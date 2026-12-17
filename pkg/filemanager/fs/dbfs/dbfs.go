@@ -378,7 +378,7 @@ func (f *DBFS) Capacity(ctx context.Context, u *ent.User) (*fs.Capacity, error) 
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get user's group", nil)
 	}
 
-	res.Used = f.user.Storage
+	res.Used = u.Storage
 	res.Total = requesterGroup.MaxStorage
 
 	if f.vasClient != nil {

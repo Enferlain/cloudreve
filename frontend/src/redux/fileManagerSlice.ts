@@ -171,7 +171,15 @@ export const fileManagerSlice = createSlice({
       state[action.payload.index].filter = action.payload.value || undefined;
     },
     applyListResponse: (state, action: PayloadAction<FileManagerArgsBase<ListResponse>>) => {
-      state[action.payload.index].list = action.payload.value;
+      const fm = state[action.payload.index];
+      fm.list = action.payload.value;
+      const parent = action.payload.value.parent;
+      if (parent?.path) {
+        if (!fm.tree[parent.path]) {
+          fm.tree[parent.path] = {};
+        }
+        fm.tree[parent.path].file = parent;
+      }
     },
     appendListResponse: (state, action: PayloadAction<FileManagerArgsBase<ListResponse>>) => {
       const newList = [...(state[action.payload.index].list?.files || []), ...action.payload.value.files];

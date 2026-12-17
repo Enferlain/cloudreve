@@ -146,9 +146,10 @@ export const getActionOpt = (
     }
 
     const parentCap = new Boolset(parent.capability);
-    const parentInShare = new CrUri(parent.path).fs() == Filesystem.share;
+    const parentFs = new CrUri(parent.path).fs();
+    const parentCollaborative = parentFs == Filesystem.share || parentFs == Filesystem.shared_with_me;
     display.showCreateFolder =
-      parentCap.enabled(NavigatorCapability.create_file) && (parent.owned || parentInShare);
+      parentCap.enabled(NavigatorCapability.create_file) && (parent.owned || parentCollaborative);
     display.showCreateFile = display.showCreateFolder && fmIndex == FileManagerIndex.main;
     display.showUpload = display.showCreateFile;
     if (display.showCreateFile) {
@@ -169,12 +170,15 @@ export const getActionOpt = (
   }
 
   const parentUrl = new CrUri(targets?.[0]?.path ?? defaultPath);
-  const inShare = parentUrl.fs() == Filesystem.share;
+  const parentFs = parentUrl.fs();
+  const inShare = parentFs == Filesystem.share;
+  const inSharedWithMe = parentFs == Filesystem.shared_with_me;
+  const inCollaborative = inShare || inSharedWithMe;
   targets.forEach((target) => {
     const readable = true;
-    // Share visitors are never owners; their writable actions are gated by
-    // the per-file capability boolset stamped from the share's props.
-    const updatable = target.owned || inShare;
+    // Share and shared-with-me collaborators are not owners; writable actions
+    // remain gated by the per-file capability boolset stamped by the server.
+    const updatable = target.owned || inCollaborative;
 
     if (display.allReadable && !readable) {
       display.allReadable = false;
@@ -245,6 +249,7 @@ export const getActionOpt = (
     display.orCapability &&
     display.orCapability.enabled(NavigatorCapability.rename_file);
   display.showCopy =
+    !inSharedWithMe &&
     display.hasUpdatable &&
     display.orCapability &&
     display.orCapability.enabled(NavigatorCapability.download_file) &&
@@ -263,6 +268,7 @@ export const getActionOpt = (
         (!t.metadata[Metadata.share_redirect] && !t.metadata[Metadata.restore_uri]),
     );
   display.showMove =
+    !inSharedWithMe &&
     display.hasUpdatable &&
     display.orCapability &&
     display.orCapability.enabled(NavigatorCapability.delete_file) &&

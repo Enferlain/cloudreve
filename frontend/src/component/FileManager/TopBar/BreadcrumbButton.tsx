@@ -4,7 +4,7 @@ import { usePopupState } from "material-ui-popup-state/hooks";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Share } from "../../../api/explorer.ts";
-import { useAppDispatch } from "../../../redux/hooks.ts";
+import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
 import { navigateToPath, openContextUrlFromUri } from "../../../redux/thunks/filemanager.ts";
 import { queueLoadShareInfo } from "../../../redux/thunks/share.ts";
 import PageTitle from "../../../router/PageTitle.tsx";
@@ -75,6 +75,17 @@ export const useBreadcrumbButtons = ({
   const uri = useMemo(() => {
     return new CrUri(path);
   }, [path]);
+
+  const resolvedSharedName = useAppSelector((s) => {
+    if (uri.is_root() || uri.fs() !== Filesystem.shared_with_me || uri.elements().length !== 1) {
+      return undefined;
+    }
+    const fm = s.fileManager?.[fmIndex];
+    if (fm?.list?.parent?.path === path && fm.list.parent.name) {
+      return fm.list.parent.name;
+    }
+    return fm?.tree?.[path]?.file?.name;
+  });
 
   useEffect(() => {
     if (uri.is_root() && uri.fs() == Filesystem.share) {
@@ -157,8 +168,8 @@ export const useBreadcrumbButtons = ({
       }
     }
 
-    return name;
-  }, [name, uri, t, shareInfo]);
+    return resolvedSharedName ?? name;
+  }, [name, resolvedSharedName, uri, t, shareInfo]);
 
   const startIcon = useMemo(() => {
     if (uri.is_root()) {

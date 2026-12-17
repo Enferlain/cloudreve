@@ -142,6 +142,7 @@ func (t *sharedWithMeNavigator) resolveSharedRoot(ctx context.Context, elem stri
 	}
 
 	loadCtx := context.WithValue(ctx, inventory.LoadFileUser{}, true)
+	loadCtx = context.WithValue(loadCtx, inventory.LoadUserGroup{}, true)
 	model, err := t.fileClient.GetByID(loadCtx, fileID)
 	if err != nil {
 		return nil, fs.ErrPathNotExist.WithError(err)
@@ -253,6 +254,7 @@ func (t *sharedWithMeNavigator) Children(ctx context.Context, parent *File, args
 	}
 
 	loadCtx := context.WithValue(ctx, inventory.LoadFileUser{}, true)
+	loadCtx = context.WithValue(loadCtx, inventory.LoadUserGroup{}, true)
 	res, err := t.baseNavigator.children(loadCtx, nil, &ListArgs{
 		Page:           args.Page,
 		Search:         args.Search,
