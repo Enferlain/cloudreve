@@ -489,11 +489,13 @@ func (d *dependency) SettingProvider() setting.Provider {
 
 	if d.ConfigProvider().System().Mode == conf.MasterMode {
 		// For master mode, setting value will be retrieved in order:
-		// Env overwrite -> KV Store -> DB Setting Store
+		// Env overwrite -> Config file overwrites -> KV Store -> DB Setting Store
 		d.settingProvider = setting.NewProvider(
 			setting.NewEnvOverrideStore(
-				setting.NewKvSettingStore(d.KV(),
-					setting.NewDbSettingStore(d.SettingClient(), nil),
+				setting.NewConfSettingStore(d.ConfigProvider(),
+					setting.NewKvSettingStore(d.KV(),
+						setting.NewDbSettingStore(d.SettingClient(), nil),
+					),
 				),
 				d.Logger(),
 			),

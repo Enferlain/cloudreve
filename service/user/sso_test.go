@@ -725,4 +725,48 @@ func TestSSOHardeningFlows(t *testing.T) {
 		require.Equal(t, "", sanitizeSSORedirect(`//evil.com`))
 		require.Equal(t, "/files", sanitizeSSORedirect("/files"))
 	})
+
+	t.Run("first OIDC user provisioned (ID=1) becomes Admin even with email auto-link disabled", func(t *testing.T) {
+		idp := newMockOIDCIdP(t)
+		idp.idTokenClaims = func(nonce string) jwt.MapClaims {
+			return jwt.MapClaims{
+				"sub":            "first-admin-sub",
+				"email":          "owner@family.local",
+				"email_verified": true,
+				"groups":         []string{"admins"},
+			}
+		}
+		dep, client, kv, group1 := newSSOTestHarness(t, &setting.SSO{
+			Enabled:              true,
+			Issuer:               idp.server.URL,
+			ClientID:             "cloudreve-client",
+			RegisterEnabled:      true,
+			RequireVerifiedEmail: true,
+			AutoLinkByEmail:      false,
+			AllowedGroups:        []string{"admins"},
+			GroupClaim:           "groups",
+		})
+		// Give group ID 1 Admin permission and create group ID 2 as DefaultGroup.
+		adminPerms := &boolset.BooleanSet{}
+		boolset.Set(int(types.GroupPermissionIsAdmin), true, adminPerms)
+		_, err := client.Group.UpdateOneID(group1.ID).SetName("Admin").SetPermissions(adminPerms).Save(context.Background())
+		require.NoError(t, err)
+		userGroup, err := client.Group.Create().SetName("User").SetPermissions(&boolset.BooleanSet{}).SetSettings(&types.GroupSetting{}).Save(context.Background())
+		require.NoError(t, err)
+		dep.SettingProvider().(*ssoTestSettings).defaultGroup = userGroup.ID
+
+		_, cbLoc := runSSOFlow(t, dep, kv, true)
+		require.Empty(t, cbLoc.Query().Get("sso_error"))
+		cEx, _ := ssoGinCtx(dep, httptest.NewRequest(http.MethodPost, "/", nil))
+		res, err := (&SSOExchangeService{Ticket: cbLoc.Query().Get("ticket")}).SSOExchange(cEx)
+		require.NoError(t, err)
+		loginResp := res.(*BuiltinLoginResponse)
+		require.NotEmpty(t, loginResp.User.ID)
+
+		ctxGroup := context.WithValue(context.Background(), inventory.LoadUserGroup{}, true)
+		created, err := dep.UserClient().GetByID(ctxGroup, 1)
+		require.NoError(t, err)
+		require.Equal(t, group1.ID, created.Edges.Group.ID)
+		require.True(t, created.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)))
+	})
 }

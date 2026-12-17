@@ -10,18 +10,14 @@ The Nix package is defined in [`nix/package.nix`](../nix/package.nix) and expose
 - Packs `frontend/build` into `application/statics/assets.zip` and embeds it into the Go binary.
 - Pins Go dependencies via `buildGoModule` with `CGO_ENABLED=0` (pure-Go SQLite via `modernc.org/sqlite`).
 - Sets `-X github.com/cloudreve/Cloudreve/v4/application/constants.DisableSelfUpdate=true` so self-update is permanently compiled out.
+- Uses a Go `1.27.5` toolchain override in `nix/package.nix` (`go_1_27` >= `1.27.5`) so Go stdlib advisories (`GO-2026-7037`..`GO-2026-7052`) are resolved in the built binary.
 
-Before deploying to your NixOS host, pin the Nix flake lock and hashes on a build machine with network access:
+This repository includes pinned `flake.lock`, `offlineCache.hash`, and `vendorHash`:
 
 ```bash
-nix flake lock
-# Replace lib.fakeHash in nix/package.nix for offlineCache and vendorHash
-# using the expected SRI hashes reported by `nix build`:
 nix build .#frontend
 nix build .#default
 ```
-
-> **Note:** `nixpkgs` should track a Go toolchain `>= 1.27.5` (or backported security patches) to resolve Go stdlib advisories flagged by `govulncheck` against `go1.27.4`.
 
 ## 2. SSD vs HDD Storage Separation
 
@@ -64,6 +60,7 @@ DBFile = /var/lib/cloudreve/cloudreve.db
 disable_delegated_admin = 1
 remote_download_enabled = 0
 credits_enabled = 0
+payment_stripe_enabled = 0
 mcp_enabled = 0
 self_update_enabled = 0
 register_enabled = 0
@@ -83,7 +80,8 @@ sso_display_name = Authelia
 sso_issuer = https://auth.example.internal
 sso_client_id = cloudreve
 sso_client_secret = <REPLACE_WITH_SECRET>
-sso_scopes = openid profile email groups
+; openid profile email are always included; sso_scopes adds extra scopes:
+sso_scopes = groups
 sso_require_verified_email = 1
 sso_auto_link_by_email = 0
 sso_group_claim = groups
@@ -101,6 +99,17 @@ cron_trash_bin_collect = @daily
 cron_oauth_cred_refresh = off
 cron_grant_expire = off
 ```
+
+### Initial Administrator Provisioning & Associating Authelia (`sso_auto_link_by_email = 0`)
+
+On a fresh database, Cloudreve elevates the **first created user (`ID == 1`)** to the `Admin` group (`GroupID == 1`):
+
+1. **Fresh install (recommended):** Boot with `register_enabled = 0`, `sso_enabled = 1`, `sso_register_enabled = 1`, and `sso_auto_link_by_email = 0` (optionally restrict `sso_allowed_groups` to an admin group on first boot). Sign in **first** via Authelia as the administrator: Cloudreve provisions `ID == 1`, elevates it to `Admin`, and permanently binds `(issuer, subject)` in `sso_binding`. Then broaden `sso_allowed_groups` to `cloudreve-users` (or disable `sso_register_enabled = 0` once all family members have logged in).
+2. **Existing local administrator (`ID == 1` already exists):** Sign in with the local admin password, let the administrator's Authelia account provision once via OIDC, and promote that Authelia-bound user to `Admin` in **Admin -> Users** (retaining `ID == 1` only for break-glass recovery or disabling local password login). Self-service OIDC linking onto an existing local account is intentionally not exposed while `sso_auto_link_by_email = 0`.
+
+### Private CA for Internal HTTPS OIDC Issuers
+
+If Authelia uses a certificate signed by a private internal CA, add the CA certificate to NixOS via `security.pki.certificateFiles = [ /path/to/internal-ca.pem ];` (or set `SSL_CERT_FILE` in the `cloudreve` systemd service environment). `ssoURLValidator` allowlists the `sso_issuer` hostname in SSRF validation while preserving standard Go TLS `ServerName` and CA chain verification.
 
 ## 4. Minimizing SSD Writes, Scans, and HDD Spin-Ups
 

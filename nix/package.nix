@@ -1,6 +1,8 @@
 {
   lib,
   buildGoModule,
+  go_1_27,
+  fetchurl,
   stdenv,
   nodejs,
   yarnConfigHook,
@@ -11,6 +13,22 @@
 }:
 
 let
+  # Pin Go >= 1.27.5 until locked nixpkgs bumps past go1.27.4 (fixes stdlib
+  # advisories GO-2026-7037..7052 flagged by govulncheck).
+  go1275 =
+    if lib.versionAtLeast go_1_27.version "1.27.5" then
+      go_1_27
+    else
+      go_1_27.overrideAttrs (_: rec {
+        version = "1.27.5";
+        src = fetchurl {
+          url = "https://go.dev/dl/go${version}.src.tar.gz";
+          hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+        };
+      });
+
+  buildGoModuleFixed = buildGoModule.override { go = go1275; };
+
   frontend = stdenv.mkDerivation {
     pname = "cloudreve-frontend";
     inherit version;
@@ -26,8 +44,7 @@ let
 
     offlineCache = fetchYarnDeps {
       yarnLock = ../frontend/yarn.lock;
-      # Placeholder until pinned against the nixpkgs revision in flake.lock.
-      hash = lib.fakeHash;
+      hash = "sha256-avSW8Mx4KiYOXcvbNFqIkelHx9APJhbgAOdrjqnIqZ8=";
     };
 
     nativeBuildInputs = [
@@ -56,7 +73,7 @@ let
     '';
   };
 in
-buildGoModule {
+buildGoModuleFixed {
   pname = "cloudreve";
   inherit version;
 
@@ -84,8 +101,7 @@ buildGoModule {
       );
   };
 
-  # Placeholder until pinned against go.mod / go.sum with nix build.
-  vendorHash = lib.fakeHash;
+  vendorHash = "sha256-rMOxW/LkNEng3AkWhiP+ql/u1b2IEOJjlIj6w90bZV8=";
 
   env.CGO_ENABLED = 0;
 
@@ -107,8 +123,15 @@ buildGoModule {
     install -Dm644 ${frontend}/share/cloudreve/assets.zip application/statics/assets.zip
   '';
 
+  postInstall = ''
+    if [ -e "$out/bin/Cloudreve" ] && [ ! -e "$out/bin/cloudreve" ]; then
+      mv "$out/bin/Cloudreve" "$out/bin/cloudreve"
+    fi
+  '';
+
   passthru = {
     inherit frontend;
+    go = go1275;
   };
 
   meta = {
