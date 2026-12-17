@@ -72,37 +72,46 @@
             };
             users.groups.cloudreve = { };
 
+            systemd.tmpfiles.rules =
+              lib.optional (cfg.stateDir != "/var/lib/cloudreve") "d ${cfg.stateDir} 0750 cloudreve cloudreve -"
+              ++ lib.optional (cfg.cacheDir != "/var/cache/cloudreve") "d ${cfg.cacheDir} 0750 cloudreve cloudreve -";
+
             systemd.services.cloudreve = {
               description = "Cloudreve file server";
               after = [ "network.target" ];
               wantedBy = [ "multi-user.target" ];
 
-              serviceConfig = {
-                Type = "simple";
-                User = "cloudreve";
-                Group = "cloudreve";
-                StateDirectory = "cloudreve";
-                StateDirectoryMode = "0750";
-                CacheDirectory = "cloudreve";
-                CacheDirectoryMode = "0750";
-                WorkingDirectory = cfg.stateDir;
-                ExecStart = "${lib.getExe cfg.package} -w -c ${cfg.configFile}";
-                Restart = "on-failure";
-                RestartSec = "5s";
+              serviceConfig =
+                lib.optionalAttrs (cfg.stateDir == "/var/lib/cloudreve") {
+                  StateDirectory = "cloudreve";
+                  StateDirectoryMode = "0750";
+                }
+                // lib.optionalAttrs (cfg.cacheDir == "/var/cache/cloudreve") {
+                  CacheDirectory = "cloudreve";
+                  CacheDirectoryMode = "0750";
+                }
+                // {
+                  Type = "simple";
+                  User = "cloudreve";
+                  Group = "cloudreve";
+                  WorkingDirectory = cfg.stateDir;
+                  ExecStart = "${lib.getExe cfg.package} -w -c ${lib.escapeShellArg cfg.configFile}";
+                  Restart = "on-failure";
+                  RestartSec = "5s";
 
-                # Systemd sandboxing while permitting SSD state/cache + HDD blob storage
-                NoNewPrivileges = true;
-                PrivateTmp = true;
-                PrivateDevices = true;
-                ProtectSystem = "strict";
-                ProtectHome = true;
-                ProtectKernelTunables = true;
-                ProtectKernelModules = true;
-                ProtectControlGroups = true;
-                RestrictSUIDSGID = true;
-                LockPersonality = true;
-                ReadWritePaths = [ cfg.stateDir cfg.cacheDir ] ++ cfg.storageDirs;
-              };
+                  # Systemd sandboxing while permitting SSD state/cache + HDD blob storage
+                  NoNewPrivileges = true;
+                  PrivateTmp = true;
+                  PrivateDevices = true;
+                  ProtectSystem = "strict";
+                  ProtectHome = true;
+                  ProtectKernelTunables = true;
+                  ProtectKernelModules = true;
+                  ProtectControlGroups = true;
+                  RestrictSUIDSGID = true;
+                  LockPersonality = true;
+                  ReadWritePaths = [ cfg.stateDir cfg.cacheDir ] ++ map (dir: "-${dir}") cfg.storageDirs;
+                };
             };
           };
         };

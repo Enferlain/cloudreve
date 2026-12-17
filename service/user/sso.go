@@ -156,6 +156,28 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 	}
 
 	browserNonce, cookieErr := c.Cookie(ssoStateCookieName)
+	if cookieErr != nil || browserNonce == "" {
+		setSSOStateCookie(c, settings, "", -1)
+		dep.Logger().Warning("SSO callback rejected: browser state cookie mismatch or missing")
+		fail("sso_state_expired")
+		return
+	}
+
+	rawPeek, ok := dep.KV().Get(service.State)
+	if !ok {
+		setSSOStateCookie(c, settings, "", -1)
+		fail("sso_state_expired")
+		return
+	}
+	peekState, ok := rawPeek.(ssoState)
+	if !ok || peekState.BrowserNonce == "" ||
+		subtle.ConstantTimeCompare([]byte(browserNonce), []byte(peekState.BrowserNonce)) != 1 {
+		setSSOStateCookie(c, settings, "", -1)
+		dep.Logger().Warning("SSO callback rejected: browser state cookie mismatch or missing")
+		fail("sso_state_expired")
+		return
+	}
+
 	setSSOStateCookie(c, settings, "", -1)
 
 	// Atomic single-use state consumption so a captured state cannot be replayed.
@@ -166,12 +188,6 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 	}
 	state, ok := rawState.(ssoState)
 	if !ok {
-		fail("sso_state_expired")
-		return
-	}
-	if cookieErr != nil || state.BrowserNonce == "" ||
-		subtle.ConstantTimeCompare([]byte(browserNonce), []byte(state.BrowserNonce)) != 1 {
-		dep.Logger().Warning("SSO callback rejected: browser state cookie mismatch or missing")
 		fail("sso_state_expired")
 		return
 	}
@@ -215,9 +231,11 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 	}
 	groups := auth.ExtractJWTClaimStrings(tokens.IDToken, sso.GroupClaim)
 
-	// Fetch userinfo when email or required group claims are absent from the ID token.
-	if (email == "" || (len(sso.AllowedGroups) > 0 && len(groups) == 0)) &&
-		tokens.AccessToken != "" && discovery.UserinfoEndpoint != "" {
+	// Fetch userinfo when email, unverified email status, or required group claims are absent from the ID token.
+	needUserInfo := email == "" ||
+		(sso.RequireVerifiedEmail && !emailVerified) ||
+		(len(sso.AllowedGroups) > 0 && len(groups) == 0)
+	if needUserInfo && tokens.AccessToken != "" && discovery.UserinfoEndpoint != "" {
 		info, rawInfo, err := fetchOIDCUserInfo(c, httpClient, discovery.UserinfoEndpoint, tokens.AccessToken, validate)
 		if err != nil {
 			dep.Logger().Warning("SSO userinfo request failed: %s", err)
@@ -227,13 +245,16 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 				fail("sso_token_invalid")
 				return
 			}
+			infoEmail := firstEmailClaim(info.Email, info.UPN, info.UniqueName)
 			if email == "" {
-				email = firstEmailClaim(info.Email, info.UPN, info.UniqueName)
+				email = infoEmail
 				if info.EmailVerified != nil {
 					emailVerified = *info.EmailVerified
 				} else {
 					emailVerified = false
 				}
+			} else if !emailVerified && info.EmailVerified != nil && (infoEmail == "" || strings.EqualFold(infoEmail, email)) {
+				emailVerified = *info.EmailVerified
 			}
 			if name == "" {
 				name = info.Name
@@ -335,6 +356,10 @@ func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, issuer
 	bindingSubject := inventory.OIDCBindingSubject(subject)
 	loadCtx := context.WithValue(c, inventory.LoadUserGroup{}, true)
 
+	if !ssoGroupsAllowed(sso.AllowedGroups, groups) {
+		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "User is not in an authorized SSO group", nil)
+	}
+
 	binding, err := bindings.Get(c, providerKey, bindingSubject)
 	switch {
 	case err == nil:
@@ -380,9 +405,6 @@ func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, issuer
 
 	if !sso.RegisterEnabled {
 		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "SSO account provisioning is disabled", nil)
-	}
-	if !ssoGroupsAllowed(sso.AllowedGroups, groups) {
-		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "User is not in an authorized SSO group", nil)
 	}
 	if err := CheckEmailAllowed(dep.SettingProvider().EmailFilter(c), email); err != nil {
 		return nil, err
@@ -573,7 +595,7 @@ func ssoTicketKey() string { return "sso_ticket_" + util.RandStringRunesCrypto(3
 // sanitizeSSORedirect keeps only same-origin relative paths so a crafted
 // login URL cannot bounce the browser to an external site after sign-in.
 func sanitizeSSORedirect(raw string) string {
-	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, `/\`) {
 		return ""
 	}
 	return raw

@@ -290,7 +290,7 @@ func (handler *Driver) Delete(ctx context.Context, files ...string) ([]string, e
 				retErr = rmErr
 				deleteFailed = append(deleteFailed, value)
 			} else {
-				handler.pruneEmptyAncestors(handler.LocalPath(ctx, value))
+				handler.pruneEmptyAncestors(root, rel)
 			}
 		} else if !os.IsNotExist(statErr) {
 			handler.l.Warning("Failed to stat file %q: %s", value, statErr)
@@ -304,17 +304,11 @@ func (handler *Driver) Delete(ctx context.Context, files ...string) ([]string, e
 }
 
 // pruneEmptyAncestors removes empty parent directories left behind by a
-// deleted blob (#3290). os.Remove fails on non-empty directories, so the
-// walk self-terminates; the climb is also bounded to the application
-// root so it can never escape the storage tree.
-func (handler *Driver) pruneEmptyAncestors(filePath string) {
-	root := filepath.Dir(util.RelativePath("x"))
-	for dir := filepath.Dir(filePath); ; dir = filepath.Dir(dir) {
-		rel, err := filepath.Rel(root, dir)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-			return
-		}
-		if err := os.Remove(dir); err != nil {
+// deleted blob (#3290). root.Remove fails on non-empty directories, and
+// os.Root bounds the climb to the policy/storage root.
+func (handler *Driver) pruneEmptyAncestors(root *os.Root, rel string) {
+	for dir := filepath.Dir(rel); dir != "." && dir != ""; dir = filepath.Dir(dir) {
+		if err := root.Remove(dir); err != nil {
 			return
 		}
 	}

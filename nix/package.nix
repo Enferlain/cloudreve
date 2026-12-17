@@ -100,11 +100,11 @@ buildGoModule {
   ];
 
   preBuild = ''
-    cp ${frontend}/share/cloudreve/assets.zip application/statics/assets.zip
+    install -Dm644 ${frontend}/share/cloudreve/assets.zip application/statics/assets.zip
   '';
 
   preCheck = ''
-    cp ${frontend}/share/cloudreve/assets.zip application/statics/assets.zip
+    install -Dm644 ${frontend}/share/cloudreve/assets.zip application/statics/assets.zip
   '';
 
   passthru = {

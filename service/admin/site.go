@@ -191,11 +191,32 @@ type (
 	GetSettingParamCtx struct{}
 )
 
+func isFullAdmin(c *gin.Context) (isAdmin bool, validUser bool) {
+	u := inventory.UserFromContext(c)
+	group := inventory.EffectiveGroup(u)
+	if u == nil || group == nil || group.Permissions == nil {
+		return false, false
+	}
+	return group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)), true
+}
+
 func (s *GetSettingService) GetSetting(c *gin.Context) (map[string]string, error) {
+	fullAdmin, validUser := isFullAdmin(c)
+	if !validUser {
+		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "Admin permission required", nil)
+	}
+
 	dep := dependency.FromContext(c)
 	res, err := dep.SettingClient().Gets(c, lo.Filter(s.Keys, func(item string, index int) bool {
-		_, ok := inventory.RedactedSettings[strings.ToLower(item)]
-		return !ok
+		if _, ok := inventory.RedactedSettings[strings.ToLower(item)]; ok {
+			return false
+		}
+		if !fullAdmin {
+			if _, ok := delegatedSettingsAllowlist[item]; !ok {
+				return false
+			}
+		}
+		return true
 	}))
 	if err != nil {
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get settings", err)
@@ -324,12 +345,11 @@ var delegatedSettingsAllowlist = map[string]struct{}{
 }
 
 func (s *SetSettingService) SetSetting(c *gin.Context) (map[string]string, error) {
-	u := inventory.UserFromContext(c)
-	group := inventory.EffectiveGroup(u)
-	if u == nil || group == nil || group.Permissions == nil {
+	fullAdmin, validUser := isFullAdmin(c)
+	if !validUser {
 		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "Full admin permission required", nil)
 	}
-	if !group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+	if !fullAdmin {
 		for k := range s.Settings {
 			if _, ok := delegatedSettingsAllowlist[k]; !ok {
 				return nil, serializer.NewError(serializer.CodeNoPermissionErr, fmt.Sprintf("Full admin permission required to modify setting %q", k), nil)

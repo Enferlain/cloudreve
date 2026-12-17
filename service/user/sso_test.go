@@ -613,5 +613,116 @@ func TestSSOHardeningFlows(t *testing.T) {
 		_, cbAllowed := runSSOFlow(t, dep, kv, true)
 		require.Empty(t, cbAllowed.Query().Get("sso_error"))
 		require.NotEmpty(t, cbAllowed.Query().Get("ticket"))
+
+		// Removing an already-bound user from allowed IdP groups must revoke SSO login.
+		groups = []string{"guests"}
+		_, cbRevoked := runSSOFlow(t, dep, kv, true)
+		require.Equal(t, "sso_account_unavailable", cbRevoked.Query().Get("sso_error"))
+	})
+
+	t.Run("email auto-link also enforces allowed IdP groups", func(t *testing.T) {
+		idp := newMockOIDCIdP(t)
+		idp.idTokenClaims = func(nonce string) jwt.MapClaims {
+			return jwt.MapClaims{
+				"sub":            "autolink-nonmember",
+				"email":          "existing@family.local",
+				"email_verified": true,
+				"groups":         []string{"guests"},
+			}
+		}
+		dep, _, kv, group := newSSOTestHarness(t, &setting.SSO{
+			Enabled:              true,
+			Issuer:               idp.server.URL,
+			ClientID:             "cloudreve-client",
+			RegisterEnabled:      true,
+			RequireVerifiedEmail: true,
+			AutoLinkByEmail:      true,
+			AllowedGroups:        []string{"family"},
+			GroupClaim:           "groups",
+		})
+		_, err := dep.UserClient().Create(context.Background(), &inventory.NewUserArgs{
+			Email:   "existing@family.local",
+			Nick:    "Existing",
+			Status:  user.StatusActive,
+			GroupID: group.ID,
+		})
+		require.NoError(t, err)
+
+		_, cbDenied := runSSOFlow(t, dep, kv, true)
+		require.Equal(t, "sso_account_unavailable", cbDenied.Query().Get("sso_error"))
+	})
+
+	t.Run("userinfo email_verified accepted when ID token supplies email only", func(t *testing.T) {
+		idp := newMockOIDCIdP(t)
+		idp.idTokenClaims = func(nonce string) jwt.MapClaims {
+			return jwt.MapClaims{
+				"sub":   "userinfo-verified-sub",
+				"email": "verified-via-ui@family.local",
+			}
+		}
+		idp.userInfoPayload = func() map[string]any {
+			return map[string]any{
+				"sub":            "userinfo-verified-sub",
+				"email":          "verified-via-ui@family.local",
+				"email_verified": true,
+			}
+		}
+		dep, _, kv, _ := newSSOTestHarness(t, &setting.SSO{
+			Enabled:              true,
+			Issuer:               idp.server.URL,
+			ClientID:             "cloudreve-client",
+			RegisterEnabled:      true,
+			RequireVerifiedEmail: true,
+		})
+		_, cbLoc := runSSOFlow(t, dep, kv, true)
+		require.Empty(t, cbLoc.Query().Get("sso_error"))
+		require.NotEmpty(t, cbLoc.Query().Get("ticket"))
+	})
+
+	t.Run("missing or wrong browser cookie does not burn valid KV state", func(t *testing.T) {
+		idp := newMockOIDCIdP(t)
+		idp.idTokenClaims = func(nonce string) jwt.MapClaims {
+			return jwt.MapClaims{"sub": "cookie-check-sub", "email": "ck@family.local", "email_verified": true}
+		}
+		dep, _, kv, _ := newSSOTestHarness(t, &setting.SSO{
+			Enabled:              true,
+			Issuer:               idp.server.URL,
+			ClientID:             "cloudreve-client",
+			RegisterEnabled:      true,
+			RequireVerifiedEmail: true,
+		})
+		cLogin, wLogin := ssoGinCtx(dep, httptest.NewRequest(http.MethodGet, "/api/v4/session/sso", nil))
+		(&SSOLoginService{}).SSOLogin(cLogin)
+		authLoc, err := url.Parse(wLogin.Header().Get("Location"))
+		require.NoError(t, err)
+		stateKey := authLoc.Query().Get("state")
+		rawState, ok := kv.Get(stateKey)
+		require.True(t, ok)
+		st := rawState.(ssoState)
+
+		// Probe without cookie must fail without deleting state.
+		cBad, wBad := ssoGinCtx(dep, httptest.NewRequest(http.MethodGet, "/api/v4/session/sso/callback", nil))
+		(&SSOCallbackService{Code: st.Nonce, State: stateKey}).SSOCallback(cBad)
+		cbBad, _ := url.Parse(wBad.Header().Get("Location"))
+		require.Equal(t, "sso_state_expired", cbBad.Query().Get("sso_error"))
+
+		// Legitimate user callback with the original cookie still succeeds.
+		reqGood := httptest.NewRequest(http.MethodGet, "/api/v4/session/sso/callback", nil)
+		for _, ck := range wLogin.Result().Cookies() {
+			if ck.Name == ssoStateCookieName {
+				reqGood.AddCookie(ck)
+			}
+		}
+		cGood, wGood := ssoGinCtx(dep, reqGood)
+		(&SSOCallbackService{Code: st.Nonce, State: stateKey}).SSOCallback(cGood)
+		cbGood, _ := url.Parse(wGood.Header().Get("Location"))
+		require.Empty(t, cbGood.Query().Get("sso_error"))
+		require.NotEmpty(t, cbGood.Query().Get("ticket"))
+	})
+
+	t.Run("sanitizeSSORedirect blocks backslash protocol-relative paths", func(t *testing.T) {
+		require.Equal(t, "", sanitizeSSORedirect(`/\evil.com`))
+		require.Equal(t, "", sanitizeSSORedirect(`//evil.com`))
+		require.Equal(t, "/files", sanitizeSSORedirect("/files"))
 	})
 }

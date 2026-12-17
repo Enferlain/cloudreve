@@ -103,8 +103,23 @@ func TestSetSettingDelegatedAllowlist(t *testing.T) {
 	require.Equal(t, "Family NAS", res["siteName"])
 
 	// Full admin can modify non-allowlisted keys.
-	svcAdmin := &SetSettingService{Settings: map[string]string{"sso_issuer": "https://auth.family.local"}}
+	svcAdmin := &SetSettingService{Settings: map[string]string{
+		"sso_issuer":  "https://auth.family.local",
+		"sms_headers": `{"Authorization":"Bearer secret"}`,
+	}}
 	resAdmin, err := svcAdmin.SetSetting(makeCtx(types.GroupPermissionIsAdmin))
 	require.NoError(t, err)
 	require.Equal(t, "https://auth.family.local", resAdmin["sso_issuer"])
+
+	// Delegated settings admins can only read allowlisted appearance settings via GetSetting.
+	getDelegated, err := (&GetSettingService{Keys: []string{"siteName", "sms_headers", "sso_issuer"}}).GetSetting(makeCtx(types.GroupPermissionAdminSettings))
+	require.NoError(t, err)
+	require.Equal(t, "Family NAS", getDelegated["siteName"])
+	require.NotContains(t, getDelegated, "sms_headers")
+	require.NotContains(t, getDelegated, "sso_issuer")
+
+	getFull, err := (&GetSettingService{Keys: []string{"siteName", "sms_headers", "sso_issuer"}}).GetSetting(makeCtx(types.GroupPermissionIsAdmin))
+	require.NoError(t, err)
+	require.Equal(t, `{"Authorization":"Bearer secret"}`, getFull["sms_headers"])
+	require.Equal(t, "https://auth.family.local", getFull["sso_issuer"])
 }
