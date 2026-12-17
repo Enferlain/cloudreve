@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/cloudreve/Cloudreve/v4/application/constants"
 )
 
 const releaseBase = "https://github.com/" + ReleaseRepo + "/releases/download/"
@@ -22,6 +25,9 @@ const releaseBase = "https://github.com/" + ReleaseRepo + "/releases/download/"
 // against checksums.txt, replaces the running binary and restarts the process.
 // On success it does not return (the process image is replaced / exited).
 func ApplyUpdate(ctx context.Context, rel *ReleaseInfo) error {
+	if constants.SelfUpdateDisabled() {
+		return errors.New("self-update is disabled in this build")
+	}
 	asset, err := platformAssetName("v" + rel.Version)
 	if err != nil {
 		return err

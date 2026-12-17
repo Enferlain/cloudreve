@@ -187,7 +187,7 @@ func (m *manager) CreateUploadSession(ctx context.Context, req *fs.UploadRequest
 	}
 
 	// If upload sentinel check is required, queue a check task
-	if d.Capabilities().StaticFeatures.Enabled(int(driver.HandlerCapabilityUploadSentinelRequired)) {
+	if m.dep != nil && d.Capabilities().StaticFeatures.Enabled(int(driver.HandlerCapabilityUploadSentinelRequired)) {
 		t, err := newUploadSentinelCheckTask(ctx, uploadSession)
 		if err != nil {
 			m.OnUploadFailed(ctx, uploadSession)
@@ -260,6 +260,10 @@ func (m *manager) ConfirmUploadSession(ctx context.Context, session *fs.UploadSe
 	// Make sure this storage policy is OK to receive data from clients to Cloudreve server.
 	if session.Policy.Type != types.PolicyTypeLocal && !session.Policy.Settings.Relay {
 		return nil, serializer.NewError(serializer.CodePolicyNotAllowed, "", nil)
+	}
+
+	if chunkIndex < 0 {
+		return nil, serializer.NewError(serializer.CodeInvalidChunkIndex, "Chunk index cannot be negative", nil)
 	}
 
 	actualSizeStart := int64(chunkIndex) * session.ChunkSize
@@ -423,6 +427,7 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 		return false, fmt.Errorf("unexpected upload session type in KV")
 	}
 
+	alreadyComplete := rangesCoverFull(fresh.RangesReceived, fresh.Props.Size)
 	fresh.RangesReceived = mergeByteRanges(fresh.RangesReceived, offset, offset+length)
 
 	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
@@ -430,7 +435,7 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 		return false, fmt.Errorf("failed to persist upload session progress: %w", err)
 	}
 
-	if rangesCoverFull(fresh.RangesReceived, fresh.Props.Size) {
+	if !alreadyComplete && rangesCoverFull(fresh.RangesReceived, fresh.Props.Size) {
 		session.RangesReceived = fresh.RangesReceived
 		return true, nil
 	}
@@ -475,6 +480,12 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 		} else {
 			if err = d.CancelToken(ctx, session); err != nil {
 				return fmt.Errorf("failed to cancel upload session: %w", err)
+			}
+		}
+
+		if session.SentinelTaskID > 0 && m.dep != nil {
+			if err := m.dep.TaskClient().SetCompleteByID(ctx, session.SentinelTaskID); err != nil {
+				m.l.Warning("Failed to set upload sentinel check task [%d] to complete: %s", session.SentinelTaskID, err)
 			}
 		}
 
@@ -586,28 +597,39 @@ func (m *manager) Update(ctx context.Context, req *fs.UploadRequest, opts ...fs.
 }
 
 func (m *manager) OnUploadFailed(ctx context.Context, session *fs.UploadSession) {
+	if session == nil {
+		return
+	}
 	ctx = context.WithoutCancel(ctx)
-	if session != nil && session.Props != nil {
+	if session.Props != nil {
 		defer releaseUploadSessionLock(session.Props.UploadSessionID)
+		if m.kv != nil {
+			_ = m.kv.Delete(UploadSessionCachePrefix, session.Props.UploadSessionID)
+		}
 	}
 	if !m.stateless {
+		if session.SentinelTaskID > 0 && m.dep != nil {
+			if err := m.dep.TaskClient().SetCompleteByID(ctx, session.SentinelTaskID); err != nil {
+				m.l.Warning("Failed to complete sentinel task [%d] on upload failure: %s", session.SentinelTaskID, err)
+			}
+		}
 		if session.LockToken != "" {
 			if err := m.Unlock(ctx, session.LockToken); err != nil {
 				m.l.Warning("OnUploadFailed hook failed to unlock: %s", err)
 			}
 		}
 
-		if session.NewFileCreated {
+		if session.Props != nil && session.NewFileCreated {
 			if err := m.Delete(ctx, []*fs.URI{session.Props.Uri}, fs.WithSysSkipSoftDelete(true)); err != nil {
 				m.l.Warning("OnUploadFailed hook failed to delete file: %s", err)
 			}
-		} else if !session.Importing {
+		} else if !session.Importing && session.Props != nil {
 			if _, err := m.fs.VersionControl(ctx, session.Props.Uri, session.EntityID, true); err != nil {
 				m.l.Warning("OnUploadFailed hook failed to version control: %s", err)
 			}
 		}
 	} else {
-		if session == nil || session.Props == nil {
+		if session.Props == nil {
 			return
 		}
 		d, err := m.GetStorageDriver(ctx, m.CastStoragePolicyOnSlave(ctx, session.Policy))
@@ -753,11 +775,27 @@ func (m *UploadSentinelCheckTask) Do(ctx context.Context) (task.Status, error) {
 		return task.StatusError, fmt.Errorf("failed to unmarshal state: %w", err)
 	}
 
+	if state.Session == nil {
+		return task.StatusCompleted, nil
+	}
+
 	l.Info("Upload sentinel check triggered, clean up stale place holder entity [%d].", state.Session.EntityID)
 	entity, err := fm.fs.GetEntity(ctx, state.Session.EntityID)
 	if err != nil {
 		l.Debug("Failed to get entity [%d]: %s, skip sentinel check.", state.Session.EntityID, err)
 		return task.StatusCompleted, nil
+	}
+	if entity.UploadSessionID() == nil {
+		// Upload already completed and cleared its placeholder upload session ID.
+		return task.StatusCompleted, nil
+	}
+
+	if state.Session.Props != nil && state.Session.Props.Uri != nil && state.Session.Props.UploadSessionID != "" {
+		if err := fm.CancelUploadSession(ctx, state.Session.Props.Uri, state.Session.Props.UploadSessionID); err == nil {
+			return task.StatusCompleted, nil
+		} else {
+			l.Debug("Sentinel CancelUploadSession for entity [%d] returned %s, falling back to blob delete.", state.Session.EntityID, err)
+		}
 	}
 
 	_, d, err := fm.getEntityPolicyDriver(ctx, entity, nil)

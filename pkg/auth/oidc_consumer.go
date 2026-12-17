@@ -4,9 +4,11 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -97,8 +99,63 @@ func VerifyOIDCIDToken(idToken, issuer, clientID, nonce string, jwks *JWKSet) (*
 	if claims.Nonce != nonce {
 		return nil, fmt.Errorf("nonce mismatch: %w", ErrOIDCInvalidToken)
 	}
+	if claims.Subject == "" {
+		return nil, fmt.Errorf("missing subject: %w", ErrOIDCInvalidToken)
+	}
 
 	return claims, nil
+}
+
+// ExtractJWTClaimStrings extracts a string or string-array claim from a JWT's
+// payload segment (call only after signature verification).
+func ExtractJWTClaimStrings(token, claimName string) []string {
+	if claimName == "" {
+		return nil
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	return ExtractJSONClaimStrings(payload, claimName)
+}
+
+// ExtractJSONClaimStrings extracts a string or string-array claim from JSON.
+func ExtractJSONClaimStrings(rawJSON []byte, claimName string) []string {
+	if claimName == "" || len(rawJSON) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(rawJSON, &obj); err != nil {
+		return nil
+	}
+	raw, ok := obj[claimName]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case string:
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 // findJWK selects the signing key by kid. A token without kid is only matched

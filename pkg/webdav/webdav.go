@@ -398,6 +398,10 @@ func parseContentRange(h string) (*contentRange, error) {
 	return &contentRange{start: start, end: end, total: total}, nil
 }
 
+func davPutMapKey(userID int, uri *fs.URI) string {
+	return fmt.Sprintf("%sdav-put-map-%d-%x", manager.UploadSessionCachePrefix, userID, sha1.Sum([]byte(uri.String())))
+}
+
 // handleRangedPut assembles a multi-request ranged PUT into a single upload
 // session. Byte-range coverage is tracked on the session in KV; the upload is
 // completed once [0,total) has been received. Only local storage policies are
@@ -410,50 +414,72 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 	dep := dependency.FromContext(c)
 	kv := dep.KV()
 
-	// One in-flight ranged upload per user+path, keyed deterministically so
-	// that subsequent chunk requests resume the same upload session.
-	sessionKey := fmt.Sprintf("dav-put-%d-%x", user.ID, sha1.Sum([]byte(uri.String())))
+	// Map user+path internally to the randomly generated upload session ID so
+	// subsequent chunk requests resume the same upload session without weakening
+	// generic session ID randomness.
+	mapKey := davPutMapKey(user.ID, uri)
 
 	var session *fs.UploadSession
-	if raw, ok := kv.Get(manager.UploadSessionCachePrefix + sessionKey); ok {
-		s, ok := raw.(fs.UploadSession)
-		if !ok || s.Props == nil {
-			kv.Delete(manager.UploadSessionCachePrefix, sessionKey)
-		} else if s.Props.Size == cr.total {
-			session = &s
+	if mappedIDRaw, ok := kv.Get(mapKey); ok {
+		if sessionID, ok := mappedIDRaw.(string); ok && sessionID != "" {
+			if raw, ok := kv.Get(manager.UploadSessionCachePrefix + sessionID); ok {
+				s, ok := raw.(fs.UploadSession)
+				if !ok || s.Props == nil {
+					_ = kv.Delete(manager.UploadSessionCachePrefix, sessionID)
+					_ = kv.Delete("", mapKey)
+				} else if s.Props.Size == cr.total {
+					session = &s
+				} else {
+					// A different upload to the same path — fail the stale session.
+					_ = kv.Delete("", mapKey)
+					_ = kv.Delete(manager.UploadSessionCachePrefix, sessionID)
+					m.OnUploadFailed(ctx, &s)
+					session = nil
+				}
+			} else {
+				_ = kv.Delete("", mapKey)
+			}
 		} else {
-			// A different upload to the same path — fail the stale session.
-			m.OnUploadFailed(ctx, &s)
-			session = nil
+			_ = kv.Delete("", mapKey)
 		}
 	}
 
 	if session == nil {
 		ttl := dep.SettingProvider().UploadSessionTTL(ctx)
-		if _, err := m.CreateUploadSession(ctx, &fs.UploadRequest{
+		cred, err := m.CreateUploadSession(ctx, &fs.UploadRequest{
 			Props: &fs.UploadProps{
-				Uri:             uri,
-				Size:            cr.total,
-				UploadSessionID: sessionKey,
-				ExpireAt:        time.Now().Add(ttl),
+				Uri:      uri,
+				Size:     cr.total,
+				ExpireAt: time.Now().Add(ttl),
 			},
 			Mode: fs.ModeOverwrite,
-		}); err != nil {
+		})
+		if err != nil {
 			return purposeStatusCodeFromError(err), err
 		}
 
-		raw, ok := kv.Get(manager.UploadSessionCachePrefix + sessionKey)
+		raw, ok := kv.Get(manager.UploadSessionCachePrefix + cred.SessionID)
 		if !ok {
 			return http.StatusInternalServerError, errors.New("upload session not persisted")
 		}
-		s := raw.(fs.UploadSession)
+		s, ok := raw.(fs.UploadSession)
+		if !ok {
+			return http.StatusInternalServerError, errors.New("invalid upload session in cache")
+		}
 		session = &s
 
 		// Only the local driver honors arbitrary write offsets; for other
 		// policies a ranged PUT cannot be assembled safely.
 		if session.Policy == nil || session.Policy.Type != types.PolicyTypeLocal {
+			_ = kv.Delete(manager.UploadSessionCachePrefix, cred.SessionID)
 			m.OnUploadFailed(ctx, session)
 			return http.StatusNotImplemented, errors.New("ranged PUT not supported by this storage policy")
+		}
+
+		if err := kv.Set(mapKey, cred.SessionID, max(1, int(ttl.Seconds()))); err != nil {
+			_ = kv.Delete(manager.UploadSessionCachePrefix, cred.SessionID)
+			m.OnUploadFailed(ctx, session)
+			return http.StatusInternalServerError, err
 		}
 	}
 
@@ -479,12 +505,14 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 		// If the session record vanished mid-upload, coverage can never
 		// complete — fail so the client retries rather than leaving a stuck
 		// placeholder.
-		if _, ok := kv.Get(manager.UploadSessionCachePrefix + sessionKey); !ok {
+		if _, ok := kv.Get(manager.UploadSessionCachePrefix + session.Props.UploadSessionID); !ok {
+			_ = kv.Delete("", mapKey)
 			return http.StatusConflict, errors.New("upload session expired")
 		}
 		return http.StatusCreated, nil
 	}
 
+	_ = kv.Delete("", mapKey)
 	res, err := m.CompleteUpload(ctx, session)
 	if err != nil {
 		return purposeStatusCodeFromError(err), err
@@ -594,6 +622,9 @@ func handleGetHeadPost(c *gin.Context, user *ent.User, fm manager.FileManager) (
 }
 
 func handleUnlock(c *gin.Context, user *ent.User, fm manager.FileManager) (retStatus int, retErr error) {
+	if davWriteForbidden(user) {
+		return http.StatusForbidden, nil
+	}
 	// http://www.webdav.org/specs/rfc4918.html#HEADER_Lock-Token says that the
 	// Lock-Token value is a Coded-URL. We strip its angle brackets.
 	t := c.Request.Header.Get("Lock-Token")
@@ -601,7 +632,24 @@ func handleUnlock(c *gin.Context, user *ent.User, fm manager.FileManager) (retSt
 		return http.StatusBadRequest, errInvalidLockToken
 	}
 	t = t[1 : len(t)-1]
-	err := fm.Unlock(c, t)
+
+	_, reqPath, status, err := stripPrefix(c.Request.URL.Path, user)
+	if err != nil {
+		return status, err
+	}
+	ancestor, uri, err := fm.SharedAddressTranslation(c, reqPath)
+	if err != nil && !ent.IsNotFound(err) {
+		return purposeStatusCodeFromError(err), err
+	}
+	if ancestor != nil {
+		release, _, err := fm.ConfirmLock(c, ancestor, uri, t)
+		if err != nil {
+			return http.StatusPreconditionFailed, err
+		}
+		release()
+	}
+
+	err = fm.Unlock(c, t)
 	if err != nil {
 		return purposeStatusCodeFromError(err), err
 	}

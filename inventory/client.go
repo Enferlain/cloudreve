@@ -241,6 +241,7 @@ func (d sqlite3Driver) Open(name string) (conn driver.Conn, err error) {
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA foreign_keys = ON;",
+		"PRAGMA temp_store = MEMORY;",
 	} {
 		if _, err = conn.(sqlite3DriverConn).Exec(pragma, nil); err != nil {
 			_ = conn.Close()

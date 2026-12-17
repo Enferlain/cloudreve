@@ -48,6 +48,7 @@ export const generateIframeSrc = (
 
 export const handleRemoteInvoke = async (
   w: Window,
+  targetOrigin: string,
   msg: DrawIOMessage,
   dispatch: AppDispatch,
   viewerState: DrawIOViewerState,
@@ -57,20 +58,25 @@ export const handleRemoteInvoke = async (
   switch (msg.funtionName) {
     case "getCurrentUser":
       const currentUser = SessionManager.currentUser();
-      sendResponse(w, msg, [
-        currentUser
-          ? {
-              displayName: currentUser?.nickname,
-              uid: currentUser?.id,
-            }
-          : null,
-      ]);
+      sendResponse(
+        w,
+        targetOrigin,
+        msg,
+        [
+          currentUser
+            ? {
+                displayName: currentUser?.nickname,
+                uid: currentUser?.id,
+              }
+            : null,
+        ],
+      );
       break;
     case "saveFile":
       try {
         const res = await dispatch(saveDrawIO((msg.functionArgs as string[])[2], viewerState.file, false));
         if (res) {
-          sendResponse(w, msg, [
+          sendResponse(w, targetOrigin, msg, [
             {
               etag: res.primary_entity,
               size: res.size,
@@ -78,14 +84,14 @@ export const handleRemoteInvoke = async (
           ]);
         }
       } catch (e) {
-        sendResponse(w, msg, null, `${e}`);
+        sendResponse(w, targetOrigin, msg, null, `${e}`);
       }
       break;
     case "getFileInfo":
       try {
         const res = await dispatch(getFileInfo({ uri: viewerState.file.path }));
         if (res) {
-          sendResponse(w, msg, [
+          sendResponse(w, targetOrigin, msg, [
             {
               id: res.id,
               size: res.size,
@@ -99,13 +105,13 @@ export const handleRemoteInvoke = async (
           ]);
         }
       } catch (e) {
-        sendResponse(w, msg, null, `${e}`);
+        sendResponse(w, targetOrigin, msg, null, `${e}`);
       }
       break;
   }
 };
 
-const sendResponse = (w: Window, msg: DrawIOMessage, respose: unknown, error?: string) => {
+const sendResponse = (w: Window, targetOrigin: string, msg: DrawIOMessage, respose: unknown, error?: string) => {
   const respMsg: {
     action: string;
     msgMarkers: unknown;
@@ -119,5 +125,5 @@ const sendResponse = (w: Window, msg: DrawIOMessage, respose: unknown, error?: s
   }
 
   console.log("Send remote invoke response PostMessage", respMsg);
-  w.postMessage(JSON.stringify(respMsg), "*");
+  w.postMessage(JSON.stringify(respMsg), targetOrigin);
 };

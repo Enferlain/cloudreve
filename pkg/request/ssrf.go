@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // ErrUnsafeURL is returned when a user-supplied URL targets an address that
@@ -287,4 +290,122 @@ func checkIP(ip net.IP) error {
 		return fmt.Errorf("CGNAT address %s: %w", ip, ErrUnsafeURL)
 	}
 	return nil
+}
+
+func isAllowedSSRFHost(host string, allowedHosts []string) bool {
+	for _, allowed := range allowedHosts {
+		if strings.EqualFold(strings.TrimSpace(allowed), host) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewSSRFCheckRedirect returns an http.Client CheckRedirect callback that
+// rejects HTTP redirects pointing to disallowed schemes or internal addresses.
+func NewSSRFCheckRedirect(opt SSRFOptions) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if opt.Disabled {
+			return nil
+		}
+		return ValidateExternalURL(req.Context(), req.URL.String(), opt)
+	}
+}
+
+// NewSSRFProtectedTransport clones base (or defaultTransport) and installs a
+// connect-time DialContext + net.Dialer.Control guard that validates resolved
+// IPs right before connect(2), defeating DNS rebinding and redirect SSRF.
+func NewSSRFProtectedTransport(base *http.Transport, opt SSRFOptions) *http.Transport {
+	var t *http.Transport
+	if base != nil {
+		t = base.Clone()
+	} else {
+		t = defaultTransport.Clone()
+	}
+	if opt.Disabled {
+		return t
+	}
+
+	// Disable proxy env lookups and connection pooling so SSRF-guarded
+	// requests cannot bypass DialContext or reuse unguarded connections.
+	t.Proxy = nil
+	t.DisableKeepAlives = true
+
+	allowedCIDRs := parseCIDRs(opt.AllowedCIDRs)
+	resolver := opt.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("invalid dial address %q: %w", address, ErrUnsafeURL)
+			}
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("non-IP peer %q: %w", host, ErrUnsafeURL)
+			}
+			return checkIPWithAllowlist(ip, allowedCIDRs)
+		},
+	}
+	plainDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid address %q: %w", addr, ErrUnsafeURL)
+		}
+		if isAllowedSSRFHost(host, opt.AllowedHosts) {
+			return plainDialer.DialContext(ctx, network, addr)
+		}
+
+		lowered := strings.ToLower(strings.TrimSpace(host))
+		if _, banned := bannedHostnames[lowered]; banned || strings.HasSuffix(lowered, ".localhost") {
+			return nil, fmt.Errorf("hostname %q is local: %w", host, ErrUnsafeURL)
+		}
+
+		if ip := net.ParseIP(host); ip != nil {
+			if err := checkIPWithAllowlist(ip, allowedCIDRs); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+
+		addrs, err := resolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", host, ErrUnsafeURL)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("no addresses for %q: %w", host, ErrUnsafeURL)
+		}
+		for _, a := range addrs {
+			if err := checkIPWithAllowlist(a.IP, allowedCIDRs); err != nil {
+				return nil, err
+			}
+		}
+
+		// Pin to the validated IP(s) so a second DNS lookup inside net.Dialer
+		// cannot rebind to a private IP.
+		var lastErr error
+		for _, a := range addrs {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+
+	return t
 }

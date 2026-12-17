@@ -19,7 +19,8 @@ const SSOCallback = () => {
   useEffect(() => {
     dispatch(setHeadlessFrameLoading(true));
     const ticket = query.get("ticket");
-    const redirect = query.get("redirect");
+    const rawRedirect = query.get("redirect");
+    const redirect = rawRedirect && rawRedirect.startsWith("/") && !rawRedirect.startsWith("//") ? rawRedirect : null;
 
     const finish = async () => {
       if (!ticket) {

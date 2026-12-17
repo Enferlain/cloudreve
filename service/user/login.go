@@ -185,6 +185,7 @@ func IssueToken(c *gin.Context) (*BuiltinLoginResponse, error) {
 	token, err := dep.TokenAuth().Issue(c, &auth.IssueTokenArgs{
 		User:        u,
 		RootTokenID: nil,
+		Revocable:   true,
 	})
 	if err != nil {
 		return nil, serializer.NewError(serializer.CodeEncryptError, "Failed to issue token pair", err)
@@ -233,9 +234,16 @@ func (s *RefreshTokenService) Delete(c *gin.Context) (string, error) {
 	}
 
 	// Block root token
+	tokenSettings := dep.SettingProvider().TokenAuth(c)
+	ttl := int(tokenSettings.RefreshTokenTTL.Seconds() + 10)
 	if claims.RootTokenID != nil {
-		tokenSettings := dep.SettingProvider().TokenAuth(c)
-		dep.KV().Set(fmt.Sprintf("%s%s", auth.RevokeTokenPrefix, claims.RootTokenID.String()), true, int(tokenSettings.RefreshTokenTTL.Seconds()+10))
+		dep.KV().Set(fmt.Sprintf("%s%s", auth.RevokeTokenPrefix, claims.RootTokenID.String()), true, ttl)
+	}
+	if headerVal := c.GetHeader(auth.AuthorizationHeader); strings.HasPrefix(headerVal, auth.TokenHeaderPrefix) {
+		accessRaw := strings.TrimPrefix(headerVal, auth.TokenHeaderPrefix)
+		if accessClaims, err := dep.TokenAuth().Claims(c, accessRaw); err == nil && accessClaims.RootTokenID != nil {
+			dep.KV().Set(fmt.Sprintf("%s%s", auth.RevokeTokenPrefix, accessClaims.RootTokenID.String()), true, ttl)
+		}
 	}
 
 	return "", nil
@@ -254,12 +262,15 @@ func (service *OtpValidationService) Verify2FA(c *gin.Context) (*ent.User, error
 	dep := dependency.FromContext(c)
 	kv := dep.KV()
 
-	sessionRaw, ok := kv.Get(fmt.Sprintf("user_2fa_%s", service.SessionID))
+	sessionRaw, ok := kv.GetAndDelete(fmt.Sprintf("user_2fa_%s", service.SessionID))
 	if !ok {
 		return nil, serializer.NewError(serializer.CodeNotFound, "Session not found", nil)
 	}
 
-	uid := sessionRaw.(int)
+	uid, ok := sessionRaw.(int)
+	if !ok {
+		return nil, serializer.NewError(serializer.CodeNotFound, "Session not found", nil)
+	}
 	ctx := context.WithValue(c, inventory.LoadUserGroup{}, true)
 	expectedUser, err := dep.UserClient().GetByID(ctx, uid)
 	if err != nil {
@@ -279,7 +290,6 @@ func (service *OtpValidationService) Verify2FA(c *gin.Context) (*ent.User, error
 		}
 	}
 
-	kv.Delete("user_2fa_", service.SessionID)
 	return expectedUser, nil
 }
 

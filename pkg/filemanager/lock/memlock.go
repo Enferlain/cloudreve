@@ -28,6 +28,7 @@ var (
 type LockSystem interface {
 	Create(now time.Time, details ...LockDetails) ([]string, error)
 	Unlock(now time.Time, tokens ...string) error
+	UnlockOwned(now time.Time, userID int, tokens ...string) error
 	Confirm(now time.Time, requests LockInfo) (func(), string, error)
 	Refresh(now time.Time, duration time.Duration, token string) (LockDetails, error)
 }
@@ -59,6 +60,8 @@ func (d *LockDetails) Key() string {
 type Owner struct {
 	// Name of the application who are currently lock this.
 	Application Application `json:"application"`
+	// UserID identifies the local user who acquired the lock when applicable.
+	UserID int `json:"user_id,omitempty"`
 }
 
 type Application struct {
@@ -230,6 +233,14 @@ func (m *memLS) canCreate(index int, ns, name string, zeroDepth bool) []*Conflic
 }
 
 func (m *memLS) Unlock(now time.Time, tokens ...string) error {
+	return m.unlock(now, 0, false, tokens...)
+}
+
+func (m *memLS) UnlockOwned(now time.Time, userID int, tokens ...string) error {
+	return m.unlock(now, userID, true, tokens...)
+}
+
+func (m *memLS) unlock(now time.Time, userID int, checkOwner bool, tokens ...string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.collectExpiredNodes(now)
@@ -239,6 +250,9 @@ func (m *memLS) Unlock(now time.Time, tokens ...string) error {
 	for i, token := range tokens {
 		n := m.byToken[token]
 		if n == nil {
+			return ErrNoSuchLock
+		}
+		if checkOwner && n.details.Owner.UserID != 0 && n.details.Owner.UserID != userID {
 			return ErrNoSuchLock
 		}
 		if n.held {

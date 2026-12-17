@@ -3,6 +3,7 @@ package crontab
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
@@ -35,6 +36,11 @@ func Register(t setting.CronType, fn CronTaskFunc) {
 	})
 }
 
+func isDisabledCron(spec string) bool {
+	trimmed := strings.TrimSpace(spec)
+	return trimmed == "" || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "disabled")
+}
+
 // NewCron constructs a new cron instance with given dependency.
 func NewCron(ctx context.Context, dep dependency.Dep) (*cron.Cron, error) {
 	settings := dep.SettingProvider()
@@ -49,7 +55,10 @@ func NewCron(ctx context.Context, dep dependency.Dep) (*cron.Cron, error) {
 	c := cron.New()
 
 	for _, r := range registrations {
-		cronConfig := settings.Cron(ctx, r.t)
+		cronConfig := strings.TrimSpace(settings.Cron(ctx, r.t))
+		if isDisabledCron(cronConfig) {
+			continue
+		}
 		if _, err := c.AddFunc(cronConfig, taskWrapper(string(r.t), cronConfig, anonymous, dep, r.fn)); err != nil {
 			l.Warning("Failed to start crontab job %q: %s", cronConfig, err)
 		}

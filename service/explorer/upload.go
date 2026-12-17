@@ -149,8 +149,20 @@ func (service *UploadService) SlaveUpload(c *gin.Context) error {
 	uploadSession := uploadSessionRaw.(fs.UploadSession)
 	uploadSession.Props.ClientSideEncrypted = true
 
-	// Parse chunk index from query
-	service.Index, _ = strconv.Atoi(c.Query("chunk"))
+	// Parse and validate chunk index from query
+	chunkIndex, err := strconv.Atoi(c.Query("chunk"))
+	if err != nil || chunkIndex < 0 {
+		return serializer.NewError(serializer.CodeInvalidChunkIndex, "Invalid chunk index", err)
+	}
+	if uploadSession.Policy != nil && uploadSession.Policy.Settings != nil &&
+		uploadSession.Policy.Settings.ChunkSize == 0 && chunkIndex > 0 {
+		return serializer.NewError(serializer.CodeInvalidChunkIndex, "Chunk index cannot be greater than 0", nil)
+	}
+	actualSizeStart := int64(chunkIndex) * uploadSession.ChunkSize
+	if actualSizeStart > 0 && actualSizeStart >= uploadSession.Props.Size {
+		return serializer.NewError(serializer.CodeInvalidChunkIndex, "Chunk offset cannot be greater than file size", nil)
+	}
+	service.Index = chunkIndex
 
 	m := manager.NewFileManager(dep, nil)
 	defer m.Recycle()

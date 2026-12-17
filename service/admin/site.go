@@ -15,6 +15,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/pkg/setting"
@@ -287,7 +288,55 @@ var (
 	}
 )
 
+// delegatedSettingsAllowlist enumerates the non-privileged appearance/UX
+// setting keys that a delegated admin with only GroupPermissionAdminSettings
+// is allowed to update. All other settings (secrets, executable paths, SSO/OIDC,
+// custom HTML/scripts, FTS, mail, payment, queue, etc.) require full admin.
+var delegatedSettingsAllowlist = map[string]struct{}{
+	"siteName":                         {},
+	"siteName_i18n":                    {},
+	"siteTitle":                        {},
+	"siteTitle_i18n":                   {},
+	"siteDes":                          {},
+	"siteDes_i18n":                     {},
+	"site_logo":                        {},
+	"site_logo_light":                  {},
+	"pwa_small_icon":                   {},
+	"pwa_medium_icon":                  {},
+	"pwa_large_icon":                   {},
+	"pwa_display":                      {},
+	"pwa_theme_color":                  {},
+	"pwa_background_color":             {},
+	"defaultTheme":                     {},
+	"theme_options":                    {},
+	"tos_url":                          {},
+	"privacy_policy_url":               {},
+	"show_app_promotion":               {},
+	"show_desktop_app_promotion":       {},
+	"show_encryption_status":           {},
+	"default_explorer_order":           {},
+	"default_explorer_order_direction": {},
+	"default_explorer_layout":          {},
+	"default_explorer_page_size":       {},
+	"default_share_order":              {},
+	"default_share_order_direction":    {},
+	"emojis":                           {},
+}
+
 func (s *SetSettingService) SetSetting(c *gin.Context) (map[string]string, error) {
+	u := inventory.UserFromContext(c)
+	group := inventory.EffectiveGroup(u)
+	if u == nil || group == nil || group.Permissions == nil {
+		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "Full admin permission required", nil)
+	}
+	if !group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+		for k := range s.Settings {
+			if _, ok := delegatedSettingsAllowlist[k]; !ok {
+				return nil, serializer.NewError(serializer.CodeNoPermissionErr, fmt.Sprintf("Full admin permission required to modify setting %q", k), nil)
+			}
+		}
+	}
+
 	dep := dependency.FromContext(c)
 	kv := dep.KV()
 	settingClient := dep.SettingClient()

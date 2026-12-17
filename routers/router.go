@@ -718,7 +718,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				controllers.ExtractArchive,
 			)
 
-			remoteDownload := wf.Group("download")
+			remoteDownload := wf.Group("download", middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+				return dep.SettingProvider().RemoteDownloadEnabled(c)
+			}))
 			{
 				// Create task to download a file
 				remoteDownload.POST("",
@@ -1070,6 +1072,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 			// Purchase a paid share with credits
 			share.POST("purchase/:id",
 				middleware.LoginRequired(),
+				middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+					return dep.SettingProvider().CreditsEnabled(c)
+				}),
 				middleware.ShareHashID(),
 				controllers.FromUri[sharesvc.SharePurchaseService](sharesvc.SharePurchaseParamCtx{}),
 				controllers.PurchaseShare,
@@ -1174,7 +1179,7 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 					)
 				}
 
-				tool := admin.Group("tool", middleware.AdminSection(types.GroupPermissionAdminSettings))
+				tool := admin.Group("tool", middleware.IsAdmin())
 				{
 					tool.GET("wopi",
 						middleware.RequiredScopes(types.ScopeAdminWrite),
@@ -1202,6 +1207,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 					// Download + install the latest release in place
 					tool.POST("update",
 						middleware.RequiredScopes(types.ScopeAdminWrite),
+						middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+							return dep.SettingProvider().SelfUpdateEnabled(c)
+						}),
 						controllers.FromQuery[adminsvc.UpdateApplyService](adminsvc.UpdateApplyParamCtx{}),
 						controllers.AdminApplyUpdate,
 					)
@@ -1342,7 +1350,7 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 					)
 				}
 
-				oauthClient := admin.Group("oauthClient", middleware.AdminSection(types.GroupPermissionAdminSettings))
+				oauthClient := admin.Group("oauthClient", middleware.IsAdmin())
 				{
 					// List OAuth clients
 					oauthClient.POST("",
@@ -1443,7 +1451,12 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 					)
 				}
 
-				vas := admin.Group("vas", middleware.AdminSection(types.GroupPermissionAdminPayment))
+				vas := admin.Group("vas",
+					middleware.AdminSection(types.GroupPermissionAdminPayment),
+					middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+						return dep.SettingProvider().CreditsEnabled(c)
+					}),
+				)
 				{
 					// 列出礼品码
 					vas.GET("giftcode",
@@ -1608,7 +1621,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				// 存储信息
 				user.GET("capacity", middleware.RequiredScopes(types.ScopeUserInfoRead), controllers.UserStorage)
 				// Agent (MCP) tokens. The secret is returned only from POST.
-				mcpTokens := user.Group("mcp/token")
+				mcpTokens := user.Group("mcp/token", middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+					return dep.SettingProvider().MCPEnabled(c)
+				}))
 				{
 					mcpTokens.GET("", controllers.UserListMCPTokens)
 					mcpTokens.POST("",
@@ -1735,7 +1750,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				}
 
 				// 积分与兑换
-				credit := user.Group("credit")
+				credit := user.Group("credit", middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+					return dep.SettingProvider().CreditsEnabled(c)
+				}))
 				{
 					// 余额与权益
 					credit.GET("",
@@ -1759,7 +1776,9 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				}
 
 				// 积分商城
-				shop := user.Group("shop")
+				shop := user.Group("shop", middleware.IsFunctionEnabled(func(c *gin.Context) bool {
+					return dep.SettingProvider().CreditsEnabled(c)
+				}))
 				{
 					// 列出商品
 					shop.GET("skus",

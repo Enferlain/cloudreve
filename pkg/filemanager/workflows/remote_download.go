@@ -215,6 +215,9 @@ func (m *RemoteDownloadTask) Do(ctx context.Context) (task.Status, error) {
 }
 
 func (m *RemoteDownloadTask) createDownloadTask(ctx context.Context, dep dependency.Dep) (task.Status, error) {
+	if !dep.SettingProvider().RemoteDownloadEnabled(ctx) {
+		return task.StatusError, fmt.Errorf("remote download is disabled (%w)", queue.CriticalErr)
+	}
 	if m.state.Handle != nil {
 		m.state.Phase = RemoteDownloadTaskPhaseMonitor
 		return task.StatusSuspending, nil

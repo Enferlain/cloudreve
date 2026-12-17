@@ -5,10 +5,14 @@ package ssrftest
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestValidateExternalURL_Scheme(t *testing.T) {
@@ -173,4 +177,41 @@ func TestValidateExternalURL_Magnet(t *testing.T) {
 	assert.NoError(t, request.ValidateExternalURL(ctx,
 		"magnet:?xt=urn:btih:abc&tr=udp://tracker.opentrackr.org:1337/announce",
 		request.SSRFOptions{}))
+}
+
+func TestSSRFGuard_ConnectTimeAndRedirect(t *testing.T) {
+	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("secret-internal"))
+	}))
+	defer internal.Close()
+
+	// Allowlist a mock "external" server host on 127.0.0.1? No: test direct
+	// dial rejection against 127.0.0.1 even if preflight were bypassed, and
+	// test redirect from an allowed host -> unallowed internal target.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	u, err := url.Parse(redirector.URL)
+	require.NoError(t, err)
+
+	// 1. Direct HTTPClient request to loopback is blocked at pre-flight & dial time.
+	client := request.NewClient(nil)
+	resp := client.Request(http.MethodGet, internal.URL, nil, request.WithSSRFGuard(request.SSRFOptions{}))
+	assert.ErrorIs(t, resp.Err, request.ErrUnsafeURL)
+
+	// 2. Redirect from allowlisted host to cloud metadata / loopback IP is blocked.
+	resp = client.Request(http.MethodGet, redirector.URL, nil,
+		request.WithSSRFGuard(request.SSRFOptions{AllowedHosts: []string{u.Hostname()}}))
+	assert.ErrorIs(t, resp.Err, request.ErrUnsafeURL)
+
+	// 3. Direct transport DialContext rejects loopback even if called directly.
+	tr := request.NewSSRFProtectedTransport(nil, request.SSRFOptions{})
+	httpCli := &http.Client{
+		Transport:     tr,
+		CheckRedirect: request.NewSSRFCheckRedirect(request.SSRFOptions{}),
+	}
+	_, err = httpCli.Get(internal.URL)
+	assert.ErrorIs(t, err, request.ErrUnsafeURL)
 }

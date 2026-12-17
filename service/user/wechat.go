@@ -143,12 +143,11 @@ func (service *WeChatCallbackService) Callback(c *gin.Context) {
 		return
 	}
 
-	rawState, ok := dep.KV().Get(service.State)
+	rawState, ok := dep.KV().GetAndDelete(service.State)
 	if !ok {
 		fail("sso_state_expired")
 		return
 	}
-	_ = dep.KV().Delete("", service.State)
 	state, ok := rawState.(ssoState)
 	if !ok {
 		fail("sso_state_expired")
@@ -166,7 +165,7 @@ func (service *WeChatCallbackService) Callback(c *gin.Context) {
 		}
 	}
 
-	httpClient := dep.RequestClient()
+	httpClient := dep.RequestClient(request.WithSSRFGuard(request.SSRFOptions{}))
 	token, err := wechatExchangeCode(c, httpClient, service.Code, wx)
 	if err != nil {
 		dep.Logger().Warning("WeChat token exchange failed: %s", err)

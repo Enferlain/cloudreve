@@ -15,6 +15,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/middleware"
 	"github.com/cloudreve/Cloudreve/v4/pkg/auth"
+	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
@@ -33,7 +34,12 @@ type stubSettingProvider struct {
 	setting.Provider
 }
 
-func (*stubSettingProvider) AuditLogEnabled(context.Context, int) bool { return false }
+func (*stubSettingProvider) AuditLogEnabled(context.Context, int) bool  { return false }
+func (*stubSettingProvider) DisableDelegatedAdmin(context.Context) bool { return false }
+func (*stubSettingProvider) RemoteDownloadEnabled(context.Context) bool { return true }
+func (*stubSettingProvider) CreditsEnabled(context.Context) bool        { return true }
+func (*stubSettingProvider) MCPEnabled(context.Context) bool            { return true }
+func (*stubSettingProvider) SelfUpdateEnabled(context.Context) bool     { return true }
 
 // TestMasterRouteWiring verifies the master router mounts the core route
 // groups end-to-end — a renamed path or dropped middleware chain fails here.
@@ -215,5 +221,172 @@ func TestDirectLinkRoutesRequireWriteScope(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type adminRouteTestUsers struct {
+	inventory.UserClient
+	user *ent.User
+}
+
+func (u *adminRouteTestUsers) GetLoginUserByID(context.Context, int) (*ent.User, error) {
+	return u.user, nil
+}
+
+type adminRouteTestDep struct {
+	dependency.Dep
+	tokenAuth *directLinkScopeTokenAuth
+	encoder   hashid.Encoder
+	users     *adminRouteTestUsers
+	settings  setting.Provider
+	kv        cache.Driver
+}
+
+func (*adminRouteTestDep) ConfigProvider() conf.ConfigProvider { return directLinkScopeConfig{} }
+func (*adminRouteTestDep) Logger() logging.Logger {
+	return logging.NewConsoleLogger(logging.LevelError)
+}
+func (*adminRouteTestDep) ServerStaticFS() static.ServeFileSystem { return nil }
+func (d *adminRouteTestDep) KV() cache.Driver                       { return d.kv }
+func (*adminRouteTestDep) GeneralAuth() auth.Auth                 { return nil }
+func (d *adminRouteTestDep) SettingProvider() setting.Provider    { return d.settings }
+func (d *adminRouteTestDep) UserClient() inventory.UserClient     { return d.users }
+func (d *adminRouteTestDep) HashIDEncoder() hashid.Encoder        { return d.encoder }
+func (d *adminRouteTestDep) TokenAuth() auth.TokenAuth            { return d.tokenAuth }
+func (d *adminRouteTestDep) ForkWithLogger(ctx context.Context, _ logging.Logger) context.Context {
+	return context.WithValue(ctx, dependency.DepCtx{}, d)
+}
+
+func TestAdminToolAndOAuthClientRequireFullAdmin(t *testing.T) {
+	oldMode := gin.Mode()
+	oldStore := middleware.Store
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		middleware.Store = oldStore
+	})
+
+	delegatePerms := &boolset.BooleanSet{}
+	boolset.Set(int(types.GroupPermissionAdminSettings), true, delegatePerms)
+	delegateUser := &ent.User{
+		ID:    2,
+		Email: "delegate@test.local",
+		Edges: ent.UserEdges{
+			Group: &ent.Group{Permissions: delegatePerms},
+		},
+	}
+
+	encoder, err := hashid.New("admin-route-test")
+	require.NoError(t, err)
+	router := initMasterRouter(&adminRouteTestDep{
+		tokenAuth: &directLinkScopeTokenAuth{},
+		encoder:   encoder,
+		users:     &adminRouteTestUsers{user: delegateUser},
+		settings:  &stubSettingProvider{},
+		kv:        cache.NewMemoStore("", nil),
+	})
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/v4/admin/tool/thumbExecutable", `{"name":"ffmpeg","executable":"ffmpeg"}`},
+		{http.MethodGet, "/api/v4/admin/tool/update", ""},
+		{http.MethodPost, "/api/v4/admin/tool/update", ""},
+		{http.MethodGet, "/api/v4/admin/tool/wopi", ""},
+		{http.MethodPost, "/api/v4/admin/tool/mail", "{}"},
+		{http.MethodPost, "/api/v4/admin/oauthClient", "{}"},
+		{http.MethodPut, "/api/v4/admin/oauthClient", "{}"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, tc.path)
+		var resp struct {
+			Code int `json:"code"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), tc.path)
+		require.Equal(t, serializer.CodeNoPermissionErr, resp.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
+	}
+}
+
+type disabledFeaturesSettingProvider struct {
+	stubSettingProvider
+}
+
+func (*disabledFeaturesSettingProvider) RemoteDownloadEnabled(context.Context) bool { return false }
+func (*disabledFeaturesSettingProvider) CreditsEnabled(context.Context) bool        { return false }
+func (*disabledFeaturesSettingProvider) MCPEnabled(context.Context) bool            { return false }
+func (*disabledFeaturesSettingProvider) SelfUpdateEnabled(context.Context) bool     { return false }
+func (*disabledFeaturesSettingProvider) RegisterEnabled(context.Context) bool       { return false }
+
+func TestAttackSurfaceRoutesDisabled(t *testing.T) {
+	oldMode := gin.Mode()
+	oldStore := middleware.Store
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() {
+		gin.SetMode(oldMode)
+		middleware.Store = oldStore
+	})
+
+	adminPerms := &boolset.BooleanSet{}
+	boolset.Set(int(types.GroupPermissionIsAdmin), true, adminPerms)
+	adminUser := &ent.User{
+		ID:    1,
+		Email: "admin@test.local",
+		Edges: ent.UserEdges{
+			Group: &ent.Group{Permissions: adminPerms},
+		},
+	}
+
+	encoder, err := hashid.New("attack-surface-test")
+	require.NoError(t, err)
+	router := initMasterRouter(&adminRouteTestDep{
+		tokenAuth: &directLinkScopeTokenAuth{},
+		encoder:   encoder,
+		users:     &adminRouteTestUsers{user: adminUser},
+		settings:  &disabledFeaturesSettingProvider{},
+		kv:        cache.NewMemoStore("", nil),
+	})
+
+	// MCP endpoint returns 403 directly.
+	mcpReq := httptest.NewRequest(http.MethodPost, "/api/v4/mcp", strings.NewReader("{}"))
+	mcpRec := httptest.NewRecorder()
+	router.ServeHTTP(mcpRec, mcpReq)
+	require.Equal(t, http.StatusForbidden, mcpRec.Code)
+
+	// Feature-gated API endpoints reject with CodeFeatureNotEnabled.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/v4/workflow/download", "{}"},
+		{http.MethodGet, "/api/v4/user/credit", ""},
+		{http.MethodPost, "/api/v4/user/credit/redeem", "{}"},
+		{http.MethodGet, "/api/v4/user/shop/skus", ""},
+		{http.MethodPost, "/api/v4/user/shop/purchase", "{}"},
+		{http.MethodPost, "/api/v4/user/shop/checkout", "{}"},
+		{http.MethodPost, "/api/v4/share/purchase/abc", "{}"},
+		{http.MethodGet, "/api/v4/admin/vas/sku", ""},
+		{http.MethodGet, "/api/v4/user/mcp/token", ""},
+		{http.MethodPost, "/api/v4/user/mcp/token", "{}"},
+		{http.MethodPost, "/api/v4/admin/tool/update", ""},
+		{http.MethodPost, "/api/v4/user", "{}"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, tc.path)
+		var resp struct {
+			Code int `json:"code"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), tc.path)
+		require.Equal(t, serializer.CodeFeatureNotEnabled, resp.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
 	}
 }

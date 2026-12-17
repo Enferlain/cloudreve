@@ -36,6 +36,9 @@ func (service *UpdateCheckService) Check(c *gin.Context) (*UpdateCheckResult, er
 		return nil, serializer.NewError(serializer.CodeParamErr, "Failed to check for updates: "+err.Error(), err)
 	}
 	ok, reason := updatecheck.SelfUpdateSupported()
+	if ok && !dep.SettingProvider().SelfUpdateEnabled(c) {
+		ok, reason = false, "disabled"
+	}
 	return &UpdateCheckResult{
 		ReleaseInfo: rel,
 		SelfUpdate:  ok,
@@ -48,11 +51,14 @@ func (service *UpdateCheckService) Check(c *gin.Context) (*UpdateCheckResult, er
 // process. The response is returned before the binary swap starts so the admin
 // sees a confirmation instead of a dropped connection.
 func (service *UpdateApplyService) Apply(c *gin.Context) (*updatecheck.ReleaseInfo, error) {
+	dep := dependency.FromContext(c)
+	if !dep.SettingProvider().SelfUpdateEnabled(c) {
+		return nil, serializer.NewError(serializer.CodeFeatureNotEnabled, "Self-update is disabled", nil)
+	}
 	if ok, reason := updatecheck.SelfUpdateSupported(); !ok {
 		return nil, serializer.NewError(serializer.CodeParamErr, "Self-update is not supported in this environment: "+reason, nil)
 	}
 
-	dep := dependency.FromContext(c)
 	rel, err := updatecheck.LatestRelease(c, dep.KV())
 	if err != nil {
 		return nil, serializer.NewError(serializer.CodeParamErr, "Failed to check for updates: "+err.Error(), err)

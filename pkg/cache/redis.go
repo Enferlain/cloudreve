@@ -128,6 +128,35 @@ func (store *RedisStore) Get(key string) (any, bool) {
 
 }
 
+var redisGetAndDeleteScript = redis.NewScript(1, `
+local v = redis.call('GET', KEYS[1])
+if v then
+	redis.call('DEL', KEYS[1])
+end
+return v
+`)
+
+// GetAndDelete atomically retrieves and deletes a key in Redis.
+func (store *RedisStore) GetAndDelete(key string) (any, bool) {
+	rc := store.pool.Get()
+	defer rc.Close()
+	if rc.Err() != nil {
+		return nil, false
+	}
+
+	v, err := redis.Bytes(redisGetAndDeleteScript.Do(rc, key))
+	if err != nil || v == nil {
+		return nil, false
+	}
+
+	finalValue, err := deserializer(v)
+	if err != nil {
+		return nil, false
+	}
+
+	return finalValue, true
+}
+
 // Gets 批量取值
 func (store *RedisStore) Gets(keys []string, prefix string) (map[string]any, []string) {
 	rc := store.pool.Get()

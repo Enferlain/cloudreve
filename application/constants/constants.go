@@ -13,6 +13,14 @@ var IsProBool = IsPro == "true"
 // LastCommit 最后commit id
 var LastCommit = "000000"
 
+// DisableSelfUpdate can be set to "true" via -ldflags in distro/Nix builds
+// to permanently disable in-place self-updates.
+var DisableSelfUpdate = "false"
+
+func SelfUpdateDisabled() bool {
+	return DisableSelfUpdate == "true"
+}
+
 const (
 	APIPrefix      = "/api/v4"
 	APIPrefixSlave = "/api/v4/slave"

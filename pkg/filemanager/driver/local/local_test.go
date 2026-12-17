@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
@@ -77,4 +79,56 @@ func TestPutOutOfOrderChunks(t *testing.T) {
 	require.NoError(t, os.WriteFile(savePath, []byte("short"), 0644))
 	err = d.CompleteUpload(ctx, &fs.UploadSession{Props: props})
 	require.Error(t, err)
+}
+
+func TestSymlinkAndTraversalContainment(t *testing.T) {
+	old := util.UseWorkingDir
+	util.UseWorkingDir = true
+	t.Cleanup(func() { util.UseWorkingDir = old })
+	base := t.TempDir()
+	t.Chdir(base)
+
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("top-secret"), 0600))
+
+	policyDir := filepath.Join("uploads", "1")
+	require.NoError(t, os.MkdirAll(policyDir, 0755))
+	require.NoError(t, os.Symlink(outsideDir, filepath.Join(policyDir, "escape")))
+	require.NoError(t, os.Symlink(secretFile, filepath.Join(policyDir, "secret-link.txt")))
+
+	d := New(&ent.StoragePolicy{
+		DirNameRule: "uploads/{uid}/{path}",
+		Settings:    &types.PolicySetting{},
+	}, logging.NewConsoleLogger(logging.LevelError), nil)
+	ctx := context.Background()
+
+	// Symlink directory escape rejected by Open, Put, Token, CompleteUpload.
+	_, err := d.Open(ctx, "uploads/1/escape/secret.txt")
+	require.Error(t, err)
+
+	_, err = d.Open(ctx, "uploads/1/secret-link.txt")
+	require.Error(t, err)
+
+	err = d.Put(ctx, &fs.UploadRequest{
+		Props: &fs.UploadProps{SavePath: "uploads/1/escape/pwned.txt", Size: 3},
+		Mode:  fs.ModeOverwrite,
+		File:  io.NopCloser(strings.NewReader("pwn")),
+	})
+	require.Error(t, err)
+	require.NoFileExists(t, filepath.Join(outsideDir, "pwned.txt"))
+
+	// Parent traversal rejected.
+	_, err = d.Open(ctx, "uploads/1/../../etc/passwd")
+	require.Error(t, err)
+
+	// Legitimate file inside policy root succeeds.
+	require.NoError(t, d.Put(ctx, &fs.UploadRequest{
+		Props: &fs.UploadProps{SavePath: "uploads/1/ok.txt", Size: 2},
+		Mode:  fs.ModeOverwrite,
+		File:  io.NopCloser(strings.NewReader("ok")),
+	}))
+	f, err := d.Open(ctx, "uploads/1/ok.txt")
+	require.NoError(t, err)
+	_ = f.Close()
 }

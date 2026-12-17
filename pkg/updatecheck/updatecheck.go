@@ -281,6 +281,9 @@ func InContainer() bool {
 
 // SelfUpdateSupported reports whether this build can self-update in place.
 func SelfUpdateSupported() (bool, string) {
+	if constants.SelfUpdateDisabled() {
+		return false, "disabled"
+	}
 	if InContainer() {
 		return false, "container"
 	}

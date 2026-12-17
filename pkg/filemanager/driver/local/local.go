@@ -36,8 +36,9 @@ var (
 
 func init() {
 	boolset.Sets(map[driver.HandlerCapability]bool{
-		driver.HandlerCapabilityProxyRequired: true,
-		driver.HandlerCapabilityInboundGet:    true,
+		driver.HandlerCapabilityProxyRequired:          true,
+		driver.HandlerCapabilityInboundGet:             true,
+		driver.HandlerCapabilityUploadSentinelRequired: true,
 	}, capabilities.StaticFeatures)
 }
 
@@ -80,6 +81,9 @@ func (handler *Driver) List(ctx context.Context, path string, onProgress driver.
 				handler.l.Warning("Failed to walk folder %q: %s", path, err)
 				return filepath.SkipDir
 			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
 
 			// Transform absolute path to relative path
 			rel, err := filepath.Rel(root, path)
@@ -107,10 +111,111 @@ func (handler *Driver) List(ctx context.Context, path string, onProgress driver.
 	return res, err
 }
 
+// literalDirPrefix extracts the leading non-placeholder directory prefix from
+// a storage policy DirNameRule.
+func literalDirPrefix(dirRule string) string {
+	cleaned := filepath.ToSlash(dirRule)
+	var parts []string
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.Contains(seg, "{") || strings.Contains(seg, "}") {
+			break
+		}
+		if seg != "" {
+			parts = append(parts, seg)
+		}
+	}
+	prefix := strings.Join(parts, "/")
+	if strings.HasPrefix(cleaned, "/") {
+		prefix = "/" + prefix
+	}
+	return filepath.FromSlash(prefix)
+}
+
+func hasParentTraversal(rawPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rawPath), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveContained opens the appropriate os.Root boundary for rawPath and
+// returns (root, relPath, error). Callers must close root when finished.
+// When policy DirNameRule defines a prefix containing rawPath, containment
+// is anchored to that policy root; relative paths without a policy root are
+// anchored to util.RelativePath("."); external absolute paths (e.g. imports
+// or separate thumb dirs) still confine the leaf via its parent directory.
+func (handler *Driver) resolveContained(rawPath string, createDirs bool) (*os.Root, string, error) {
+	if rawPath == "" {
+		return nil, "", errors.New("empty path")
+	}
+	if hasParentTraversal(rawPath) {
+		return nil, "", errors.New("path traversal not allowed")
+	}
+
+	native := filepath.FromSlash(rawPath)
+	dst := util.RelativePath(native)
+
+	var rootDir string
+	if handler.Policy != nil && handler.Policy.DirNameRule != "" {
+		prefix := literalDirPrefix(handler.Policy.DirNameRule)
+		if prefix != "" && prefix != string(filepath.Separator) {
+			candidate := util.RelativePath(prefix)
+			if rel, err := filepath.Rel(candidate, dst); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				rootDir = candidate
+			}
+		}
+	}
+
+	if rootDir == "" {
+		if !filepath.IsAbs(native) {
+			rootDir = util.RelativePath(".")
+			if rootDir == "" {
+				rootDir = "."
+			}
+		} else {
+			rootDir = filepath.Dir(dst)
+		}
+	}
+
+	rel, err := filepath.Rel(rootDir, dst)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, "", fmt.Errorf("path %q escapes storage root %q", rawPath, rootDir)
+	}
+
+	if createDirs {
+		if err := os.MkdirAll(rootDir, Perm); err != nil {
+			return nil, "", fmt.Errorf("failed to create storage root: %w", err)
+		}
+	}
+
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, "", err
+	}
+	if createDirs {
+		if dir := filepath.Dir(rel); dir != "." {
+			if err := root.MkdirAll(dir, Perm); err != nil {
+				_ = root.Close()
+				return nil, "", fmt.Errorf("failed to create directory: %w", err)
+			}
+		}
+	}
+
+	return root, rel, nil
+}
+
 // Get 获取文件内容
 func (handler *Driver) Open(ctx context.Context, path string) (*os.File, error) {
-	// 打开文件
-	file, err := os.Open(handler.LocalPath(ctx, path))
+	root, rel, err := handler.resolveContained(path, false)
+	if err != nil {
+		handler.l.Debug("Failed to resolve file path: %s", err)
+		return nil, err
+	}
+	defer root.Close()
+
+	file, err := root.Open(rel)
 	if err != nil {
 		handler.l.Debug("Failed to open file: %s", err)
 		return nil, err
@@ -126,26 +231,22 @@ func (handler *Driver) LocalPath(ctx context.Context, path string) string {
 // Put 将文件流保存到指定目录
 func (handler *Driver) Put(ctx context.Context, file *fs.UploadRequest) error {
 	defer file.Close()
-	dst := util.RelativePath(filepath.FromSlash(file.Props.SavePath))
+	root, rel, err := handler.resolveContained(file.Props.SavePath, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	// 如果非 Overwrite，则检查是否有重名冲突
 	if file.Mode&fs.ModeOverwrite != fs.ModeOverwrite {
-		if util.Exists(dst) {
-			handler.l.Warning("File with the same name existed or unavailable: %s", dst)
+		if _, err := root.Lstat(rel); err == nil {
+			handler.l.Warning("File with the same name existed or unavailable: %s", file.Props.SavePath)
 			return errors.New("file with the same name existed or unavailable")
 		}
 	}
 
-	if err := handler.prepareFileDirectory(dst); err != nil {
-		return err
-	}
-
 	openMode := os.O_CREATE | os.O_RDWR
-	// if file.Mode&fs.ModeOverwrite == fs.ModeOverwrite && file.Offset == 0 {
-	// 	openMode |= os.O_TRUNC
-	// }
-
-	out, err := os.OpenFile(dst, openMode, Perm)
+	out, err := root.OpenFile(rel, openMode, Perm)
 	if err != nil {
 		handler.l.Warning("Failed to open or create file: %s", err)
 		return err
@@ -172,20 +273,31 @@ func (handler *Driver) Delete(ctx context.Context, files ...string) ([]string, e
 	var retErr error
 
 	for _, value := range files {
-		filePath := util.RelativePath(filepath.FromSlash(value))
-		if util.Exists(filePath) {
-			err := os.Remove(filePath)
-			if err != nil {
-				handler.l.Warning("Failed to delete file: %s", err)
-				retErr = err
-				deleteFailed = append(deleteFailed, value)
-			} else {
-				handler.pruneEmptyAncestors(filePath)
+		root, rel, err := handler.resolveContained(value, false)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
 			}
+			handler.l.Warning("Failed to resolve file for delete %q: %s", value, err)
+			retErr = err
+			deleteFailed = append(deleteFailed, value)
+			continue
 		}
 
-		//// 尝试删除文件的缩略图（如果有）
-		//_ = os.Remove(util.RelativePath(value + model.GetSettingByNameWithDefault("thumb_file_suffix", "._thumb")))
+		if _, statErr := root.Lstat(rel); statErr == nil {
+			if rmErr := root.Remove(rel); rmErr != nil {
+				handler.l.Warning("Failed to delete file: %s", rmErr)
+				retErr = rmErr
+				deleteFailed = append(deleteFailed, value)
+			} else {
+				handler.pruneEmptyAncestors(handler.LocalPath(ctx, value))
+			}
+		} else if !os.IsNotExist(statErr) {
+			handler.l.Warning("Failed to stat file %q: %s", value, statErr)
+			retErr = statErr
+			deleteFailed = append(deleteFailed, value)
+		}
+		_ = root.Close()
 	}
 
 	return deleteFailed, retErr
@@ -220,16 +332,19 @@ func (handler *Driver) Source(ctx context.Context, e fs.Entity, args *driver.Get
 
 // Token 获取上传策略和认证Token，本地策略直接返回空值
 func (handler *Driver) Token(ctx context.Context, uploadSession *fs.UploadSession, file *fs.UploadRequest) (*fs.UploadCredential, error) {
-	if file.Mode&fs.ModeOverwrite != fs.ModeOverwrite && util.Exists(uploadSession.Props.SavePath) {
-		return nil, errors.New("placeholder file already exist")
+	root, rel, err := handler.resolveContained(uploadSession.Props.SavePath, true)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	if file.Mode&fs.ModeOverwrite != fs.ModeOverwrite {
+		if _, err := root.Lstat(rel); err == nil {
+			return nil, errors.New("placeholder file already exist")
+		}
 	}
 
-	dst := util.RelativePath(filepath.FromSlash(uploadSession.Props.SavePath))
-	if err := handler.prepareFileDirectory(dst); err != nil {
-		return nil, fmt.Errorf("failed to prepare file directory: %w", err)
-	}
-
-	f, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, Perm)
+	f, err := root.OpenFile(rel, os.O_RDWR|os.O_CREATE|os.O_TRUNC, Perm)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create placeholder file: %w", err)
 	}
@@ -254,19 +369,6 @@ func (handler *Driver) Token(ctx context.Context, uploadSession *fs.UploadSessio
 	}, nil
 }
 
-func (h *Driver) prepareFileDirectory(dst string) error {
-	basePath := filepath.Dir(dst)
-	if !util.Exists(basePath) {
-		err := os.MkdirAll(basePath, Perm)
-		if err != nil {
-			h.l.Warning("Failed to create directory: %s", err)
-			return err
-		}
-	}
-
-	return nil
-}
-
 // 取消上传凭证
 func (handler *Driver) CancelToken(ctx context.Context, uploadSession *fs.UploadSession) error {
 	return nil
@@ -278,7 +380,12 @@ func (handler *Driver) CompleteUpload(ctx context.Context, session *fs.UploadSes
 	// reporting success so a missing or lost range fails loudly instead of
 	// leaving a corrupted blob.
 	if session.Props != nil && session.Props.SavePath != "" {
-		stat, err := os.Stat(handler.LocalPath(ctx, session.Props.SavePath))
+		root, rel, err := handler.resolveContained(session.Props.SavePath, false)
+		if err != nil {
+			return fmt.Errorf("failed to resolve uploaded file: %w", err)
+		}
+		defer root.Close()
+		stat, err := root.Stat(rel)
 		if err != nil {
 			return fmt.Errorf("failed to stat uploaded file: %w", err)
 		}

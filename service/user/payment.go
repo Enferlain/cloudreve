@@ -120,6 +120,9 @@ func (service *CheckoutSessionService) Create(c *gin.Context) (*CheckoutResponse
 func (service *PaymentOrderService) Get(c *gin.Context) (*PaymentOrderResponse, error) {
 	dep := dependency.FromContext(c)
 	u := inventory.UserFromContext(c)
+	if !dep.SettingProvider().Payment(c).Enabled {
+		return nil, serializer.NewError(serializer.CodeFeatureNotEnabled, "Cash checkout is not enabled", nil)
+	}
 
 	orderID, err := dep.HashIDEncoder().Decode(service.ID, hashid.PaymentID)
 	if err != nil {

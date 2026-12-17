@@ -94,6 +94,11 @@ func (store *MemoStore) Get(key string) (any, bool) {
 	return getValue(store.Store.Load(key))
 }
 
+// GetAndDelete atomically retrieves and deletes a key.
+func (store *MemoStore) GetAndDelete(key string) (any, bool) {
+	return getValue(store.Store.LoadAndDelete(key))
+}
+
 // Gets 批量取值
 func (store *MemoStore) Gets(keys []string, prefix string) (map[string]any, []string) {
 	var res = make(map[string]interface{})

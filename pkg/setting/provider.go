@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/auth/requestinfo"
@@ -268,6 +269,16 @@ type (
 		// ExposeUserEmail returns true if user email should be exposed to other
 		// signed-in users in redacted responses.
 		ExposeUserEmail(ctx context.Context) bool
+		// DisableDelegatedAdmin returns true if delegated admin permissions are disabled globally.
+		DisableDelegatedAdmin(ctx context.Context) bool
+		// RemoteDownloadEnabled returns true if remote download workflows are enabled globally.
+		RemoteDownloadEnabled(ctx context.Context) bool
+		// CreditsEnabled returns true if credits/shop/VAS features are enabled globally.
+		CreditsEnabled(ctx context.Context) bool
+		// MCPEnabled returns true if the MCP endpoint and agent tokens are enabled.
+		MCPEnabled(ctx context.Context) bool
+		// SelfUpdateEnabled returns true if in-place server self-update is enabled.
+		SelfUpdateEnabled(ctx context.Context) bool
 		// SSO returns the inbound single sign-on (OIDC) settings.
 		SSO(ctx context.Context) *SSO
 		QQConnect(ctx context.Context) *QQConnect
@@ -1018,7 +1029,7 @@ func (s *settingProvider) AbuseCaptchaEnabled(ctx context.Context) bool {
 }
 
 func (s *settingProvider) ShopNavEnabled(ctx context.Context) bool {
-	return s.getBoolean(ctx, "shop_nav", true)
+	return s.CreditsEnabled(ctx) && s.getBoolean(ctx, "shop_nav", true)
 }
 
 func (s *settingProvider) ShareScoreRate(ctx context.Context) float64 {
@@ -1070,15 +1081,32 @@ func (s *settingProvider) SSO(ctx context.Context) *SSO {
 	issuer = strings.TrimSuffix(issuer, "/.well-known/openid-configuration")
 	issuer = strings.TrimRight(issuer, "/")
 
+	var allowedGroups []string
+	for _, entry := range strings.FieldsFunc(s.getString(ctx, "sso_allowed_groups", ""), func(r rune) bool {
+		return r == ',' || r == '\n' || r == ';'
+	}) {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			allowedGroups = append(allowedGroups, entry)
+		}
+	}
+	groupClaim := strings.TrimSpace(s.getString(ctx, "sso_group_claim", "groups"))
+	if groupClaim == "" {
+		groupClaim = "groups"
+	}
+
 	return &SSO{
-		Enabled:         s.getBoolean(ctx, "sso_enabled", false),
-		DisplayName:     s.getString(ctx, "sso_display_name", "SSO"),
-		Issuer:          issuer,
-		ClientID:        s.getString(ctx, "sso_client_id", ""),
-		ClientSecret:    s.getString(ctx, "sso_client_secret", ""),
-		Scopes:          strings.Join(scopeList, " "),
-		RegisterEnabled: s.getBoolean(ctx, "sso_register_enabled", true),
-		AutoRedirect:    s.getBoolean(ctx, "sso_auto_redirect", false),
+		Enabled:              s.getBoolean(ctx, "sso_enabled", false),
+		DisplayName:          s.getString(ctx, "sso_display_name", "SSO"),
+		Issuer:               issuer,
+		ClientID:             s.getString(ctx, "sso_client_id", ""),
+		ClientSecret:         s.getString(ctx, "sso_client_secret", ""),
+		Scopes:               strings.Join(scopeList, " "),
+		RegisterEnabled:      s.getBoolean(ctx, "sso_register_enabled", true),
+		AutoRedirect:         s.getBoolean(ctx, "sso_auto_redirect", false),
+		RequireVerifiedEmail: s.getBoolean(ctx, "sso_require_verified_email", true),
+		AutoLinkByEmail:      s.getBoolean(ctx, "sso_auto_link_by_email", false),
+		AllowedGroups:        allowedGroups,
+		GroupClaim:           groupClaim,
 	}
 }
 
@@ -1142,6 +1170,29 @@ func (s *settingProvider) EmailFilter(ctx context.Context) *EmailFilter {
 
 func (s *settingProvider) ExposeUserEmail(ctx context.Context) bool {
 	return s.getBoolean(ctx, "expose_user_email", true)
+}
+
+func (s *settingProvider) DisableDelegatedAdmin(ctx context.Context) bool {
+	return s.getBoolean(ctx, "disable_delegated_admin", false)
+}
+
+func (s *settingProvider) RemoteDownloadEnabled(ctx context.Context) bool {
+	return s.getBoolean(ctx, "remote_download_enabled", true)
+}
+
+func (s *settingProvider) CreditsEnabled(ctx context.Context) bool {
+	return s.getBoolean(ctx, "credits_enabled", true)
+}
+
+func (s *settingProvider) MCPEnabled(ctx context.Context) bool {
+	return s.getBoolean(ctx, "mcp_enabled", true)
+}
+
+func (s *settingProvider) SelfUpdateEnabled(ctx context.Context) bool {
+	if constants.SelfUpdateDisabled() {
+		return false
+	}
+	return s.getBoolean(ctx, "self_update_enabled", true)
 }
 
 // ExplorerDefaults holds site-wide defaults for file listings. Empty order,

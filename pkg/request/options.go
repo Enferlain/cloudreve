@@ -35,6 +35,7 @@ type options struct {
 	withCorrelationID bool
 	cookieJar         http.CookieJar
 	transport         *http.Transport
+	ssrf              *SSRFOptions
 }
 
 type optionFunc func(*options)
@@ -182,5 +183,14 @@ func WithCorrelationID() Option {
 func WithCookieJar(jar http.CookieJar) Option {
 	return optionFunc(func(o *options) {
 		o.cookieJar = jar
+	})
+}
+
+// WithSSRFGuard enforces pre-flight, redirect, and connect-time SSRF validation
+// for outbound HTTP requests made by this client.
+func WithSSRFGuard(opt SSRFOptions) Option {
+	return optionFunc(func(o *options) {
+		copyOpt := opt
+		o.ssrf = &copyOpt
 	})
 }

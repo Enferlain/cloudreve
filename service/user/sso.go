@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/hex"
@@ -34,18 +35,21 @@ type (
 )
 
 const (
-	ssoStateTTL     = 600 // seconds the authorization state stays valid
-	ssoTicketTTL    = 60  // seconds the one-time login ticket stays valid
-	ssoDiscoveryTTL = 3600
-	ssoJWKSTTL      = 900
+	ssoStateTTL        = 600 // seconds the authorization state stays valid
+	ssoTicketTTL       = 60  // seconds the one-time login ticket stays valid
+	ssoDiscoveryTTL    = 3600
+	ssoJWKSTTL         = 900
+	ssoStateCookieName = "cloudreve_sso_state"
 )
 
 // ssoState is the one-time server-side state stored for an in-flight SSO flow.
 // Storing it in KV (single-use) prevents replay and binds the callback to the
-// exact login attempt that generated it.
+// exact login attempt and initiating browser that generated it.
 type ssoState struct {
-	Nonce    string
-	Redirect string
+	Nonce        string
+	BrowserNonce string
+	CodeVerifier string
+	Redirect     string
 	// LinkUserID is non-zero for account-link flows (QQ Connect): the
 	// resolved external identity binds to this user instead of signing in.
 	LinkUserID int
@@ -82,9 +86,13 @@ func (service *SSOLoginService) SSOLogin(c *gin.Context) {
 		return
 	}
 
+	browserNonce := util.RandStringRunesCrypto(32)
+	codeVerifier := util.RandStringRunesCrypto(64)
 	state := ssoState{
-		Nonce:    util.RandStringRunesCrypto(32),
-		Redirect: redirect,
+		Nonce:        util.RandStringRunesCrypto(32),
+		BrowserNonce: browserNonce,
+		CodeVerifier: codeVerifier,
+		Redirect:     redirect,
 	}
 	stateKey := ssoStateKey()
 	if err := dep.KV().Set(stateKey, state, ssoStateTTL); err != nil {
@@ -105,8 +113,11 @@ func (service *SSOLoginService) SSOLogin(c *gin.Context) {
 	q.Set("scope", sso.Scopes)
 	q.Set("state", stateKey)
 	q.Set("nonce", state.Nonce)
+	q.Set("code_challenge", pkceS256Challenge(codeVerifier))
+	q.Set("code_challenge_method", "S256")
 	authorize.RawQuery = q.Encode()
 
+	setSSOStateCookie(c, settings, browserNonce, ssoStateTTL)
 	c.Redirect(http.StatusFound, authorize.String())
 }
 
@@ -144,15 +155,23 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 		return
 	}
 
-	// Single-use state: Get then Delete so a captured state cannot be replayed.
-	rawState, ok := dep.KV().Get(service.State)
+	browserNonce, cookieErr := c.Cookie(ssoStateCookieName)
+	setSSOStateCookie(c, settings, "", -1)
+
+	// Atomic single-use state consumption so a captured state cannot be replayed.
+	rawState, ok := dep.KV().GetAndDelete(service.State)
 	if !ok {
 		fail("sso_state_expired")
 		return
 	}
-	_ = dep.KV().Delete("", service.State)
 	state, ok := rawState.(ssoState)
 	if !ok {
+		fail("sso_state_expired")
+		return
+	}
+	if cookieErr != nil || state.BrowserNonce == "" ||
+		subtle.ConstantTimeCompare([]byte(browserNonce), []byte(state.BrowserNonce)) != 1 {
+		dep.Logger().Warning("SSO callback rejected: browser state cookie mismatch or missing")
 		fail("sso_state_expired")
 		return
 	}
@@ -164,10 +183,10 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 		return
 	}
 
-	validate := ssoURLValidator(c, sso)
-	httpClient := dep.RequestClient()
+	validate, ssrfOpt := ssoURLValidator(c, sso)
+	httpClient := dep.RequestClient(request.WithSSRFGuard(ssrfOpt))
 
-	tokens, err := exchangeOIDCCode(c, httpClient, discovery.TokenEndpoint, service.Code, ssoCallbackURL(settings, c), sso.ClientID, sso.ClientSecret, validate)
+	tokens, err := exchangeOIDCCode(c, httpClient, discovery.TokenEndpoint, service.Code, ssoCallbackURL(settings, c), sso.ClientID, sso.ClientSecret, state.CodeVerifier, validate)
 	if err != nil {
 		dep.Logger().Warning("SSO token exchange failed: %s", err)
 		fail("sso_exchange_failed")
@@ -185,6 +204,7 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 	// AD FS userinfo returns only sub, so the ID token is the primary
 	// source for name/email/upn (#3572).
 	email := firstEmailClaim(claims.Email, claims.UPN, claims.UniqueName)
+	emailVerified := claims.EmailVerified
 	name := claims.Name
 	if name == "" {
 		name = strings.TrimSpace(claims.GivenName + " " + claims.FamilyName)
@@ -193,14 +213,28 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 	if preferred == "" {
 		preferred = claims.UniqueName
 	}
+	groups := auth.ExtractJWTClaimStrings(tokens.IDToken, sso.GroupClaim)
 
-	// Some providers omit email from the ID token; fall back to userinfo.
-	if email == "" && tokens.AccessToken != "" && discovery.UserinfoEndpoint != "" {
-		info, err := fetchOIDCUserInfo(c, httpClient, discovery.UserinfoEndpoint, tokens.AccessToken, validate)
+	// Fetch userinfo when email or required group claims are absent from the ID token.
+	if (email == "" || (len(sso.AllowedGroups) > 0 && len(groups) == 0)) &&
+		tokens.AccessToken != "" && discovery.UserinfoEndpoint != "" {
+		info, rawInfo, err := fetchOIDCUserInfo(c, httpClient, discovery.UserinfoEndpoint, tokens.AccessToken, validate)
 		if err != nil {
 			dep.Logger().Warning("SSO userinfo request failed: %s", err)
 		} else {
-			email = firstEmailClaim(info.Email, info.UPN, info.UniqueName)
+			if info.Sub == "" || info.Sub != claims.Subject {
+				dep.Logger().Warning("SSO userinfo subject mismatch: got %q want %q", info.Sub, claims.Subject)
+				fail("sso_token_invalid")
+				return
+			}
+			if email == "" {
+				email = firstEmailClaim(info.Email, info.UPN, info.UniqueName)
+				if info.EmailVerified != nil {
+					emailVerified = *info.EmailVerified
+				} else {
+					emailVerified = false
+				}
+			}
 			if name == "" {
 				name = info.Name
 				if name == "" {
@@ -213,14 +247,22 @@ func (service *SSOCallbackService) SSOCallback(c *gin.Context) {
 					preferred = info.UniqueName
 				}
 			}
+			if len(groups) == 0 {
+				groups = auth.ExtractJSONClaimStrings(rawInfo, sso.GroupClaim)
+			}
 		}
 	}
 	if email == "" {
 		fail("sso_no_email")
 		return
 	}
+	if sso.RequireVerifiedEmail && !emailVerified {
+		dep.Logger().Info("SSO login rejected for %q: unverified email", email)
+		fail("sso_email_unverified")
+		return
+	}
 
-	targetUser, err := ssoResolveUser(c, dep, sso, email, name, preferred)
+	targetUser, err := ssoResolveUser(c, dep, sso, discovery.Issuer, claims.Subject, email, emailVerified, name, preferred, groups)
 	if err != nil {
 		dep.Logger().Info("SSO login rejected for %q: %s", email, err)
 		fail("sso_account_unavailable")
@@ -254,11 +296,10 @@ type SSOExchangeService struct {
 func (service *SSOExchangeService) SSOExchange(c *gin.Context) (any, error) {
 	dep := dependency.FromContext(c)
 
-	raw, ok := dep.KV().Get(service.Ticket)
+	raw, ok := dep.KV().GetAndDelete(service.Ticket)
 	if !ok {
 		return nil, serializer.NewError(serializer.CodeCredentialInvalid, "Invalid or expired SSO ticket", nil)
 	}
-	_ = dep.KV().Delete("", service.Ticket)
 
 	uid, ok := raw.(int)
 	if !ok {
@@ -281,12 +322,26 @@ func (service *SSOExchangeService) SSOExchange(c *gin.Context) (any, error) {
 	return IssueToken(c)
 }
 
-// ssoResolveUser finds or provisions the local account for an SSO identity.
-func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, email, name, preferred string) (*ent.User, error) {
-	userClient := dep.UserClient()
+// ssoResolveUser finds or provisions the local account for an SSO identity,
+// permanently bound by (issuer, subject).
+func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, issuer, subject, email string, emailVerified bool, name, preferred string, groups []string) (*ent.User, error) {
+	if subject == "" {
+		return nil, serializer.NewError(serializer.CodeCredentialInvalid, "SSO identity missing subject", nil)
+	}
 
-	u, err := userClient.GetByEmail(context.WithValue(c, inventory.LoadUserGroup{}, true), email)
-	if err == nil {
+	userClient := dep.UserClient()
+	bindings := dep.SsoBindingClient()
+	providerKey := inventory.OIDCProviderKey(issuer)
+	bindingSubject := inventory.OIDCBindingSubject(subject)
+	loadCtx := context.WithValue(c, inventory.LoadUserGroup{}, true)
+
+	binding, err := bindings.Get(c, providerKey, bindingSubject)
+	switch {
+	case err == nil:
+		u, err := userClient.GetByID(loadCtx, binding.UserID)
+		if err != nil {
+			return nil, fmt.Errorf("SSO binding resolved to missing user %d: %w", binding.UserID, err)
+		}
 		if u, err = userClient.LiftExpiredBan(c, u); err != nil {
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to lift expired ban", err)
 		}
@@ -294,10 +349,40 @@ func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, email,
 			return nil, err
 		}
 		return u, nil
+	case !ent.IsNotFound(err):
+		return nil, serializer.NewError(serializer.CodeDBError, "Failed to look up SSO binding", err)
+	}
+
+	// No (issuer, subject) binding exists yet. Check if a local account with this
+	// email already exists; automatic linking is disabled by default.
+	existing, emailErr := userClient.GetByEmail(loadCtx, email)
+	switch {
+	case emailErr == nil:
+		if !sso.AutoLinkByEmail {
+			return nil, serializer.NewError(serializer.CodeNoPermissionErr, "Existing local account is not linked to this SSO identity", nil)
+		}
+		if !emailVerified {
+			return nil, serializer.NewError(serializer.CodeNoPermissionErr, "Verified email is required to auto-link an existing account", nil)
+		}
+		if existing, err = userClient.LiftExpiredBan(c, existing); err != nil {
+			return nil, serializer.NewError(serializer.CodeDBError, "Failed to lift expired ban", err)
+		}
+		if err := checkUserStatus(c, existing); err != nil {
+			return nil, err
+		}
+		if _, err := bindings.Bind(c, existing.ID, providerKey, bindingSubject); err != nil {
+			return nil, serializer.NewError(serializer.CodeDBError, "Failed to bind SSO identity", err)
+		}
+		return existing, nil
+	case !ent.IsNotFound(emailErr):
+		return nil, serializer.NewError(serializer.CodeDBError, "Failed to check existing account", emailErr)
 	}
 
 	if !sso.RegisterEnabled {
 		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "SSO account provisioning is disabled", nil)
+	}
+	if !ssoGroupsAllowed(sso.AllowedGroups, groups) {
+		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "User is not in an authorized SSO group", nil)
 	}
 	if err := CheckEmailAllowed(dep.SettingProvider().EmailFilter(c), email); err != nil {
 		return nil, err
@@ -311,17 +396,81 @@ func ssoResolveUser(c *gin.Context, dep dependency.Dep, sso *setting.SSO, email,
 		nick = strings.Split(email, "@")[0]
 	}
 
-	newUser, err := userClient.Create(c, &inventory.NewUserArgs{
+	txUsers, tx, txCtx, err := inventory.WithTx(c, userClient)
+	if err != nil {
+		return nil, serializer.NewError(serializer.CodeDBError, "Failed to start provisioning transaction", err)
+	}
+
+	newUser, err := txUsers.Create(txCtx, &inventory.NewUserArgs{
 		Email:   email,
 		Nick:    nick,
 		Status:  user.StatusActive,
 		GroupID: dep.SettingProvider().DefaultGroup(c),
 	})
 	if err != nil {
+		_ = inventory.Rollback(tx)
 		return nil, fmt.Errorf("failed to provision SSO user: %w", err)
 	}
 
-	return newUser, nil
+	txBindings := bindings.SetClient(txUsers.GetClient()).(inventory.SsoBindingClient)
+	if _, err := txBindings.Bind(txCtx, newUser.ID, providerKey, bindingSubject); err != nil {
+		_ = inventory.Rollback(tx)
+		return nil, fmt.Errorf("failed to bind provisioned SSO user: %w", err)
+	}
+
+	if err := inventory.Commit(tx); err != nil {
+		return nil, fmt.Errorf("failed to commit SSO user provisioning: %w", err)
+	}
+
+	return userClient.GetByID(loadCtx, newUser.ID)
+}
+
+func ssoGroupsAllowed(allowed, actual []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, want := range allowed {
+		for _, got := range actual {
+			if got == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pkceS256Challenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func isSecureCookieRequest(c *gin.Context, settings setting.Provider) bool {
+	if c != nil && c.Request != nil {
+		if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+			return true
+		}
+	}
+	if settings != nil && c != nil {
+		if u := settings.SiteURL(c); u != nil && strings.EqualFold(u.Scheme, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+func setSSOStateCookie(c *gin.Context, settings setting.Provider, value string, maxAge int) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     ssoStateCookieName,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   isSecureCookieRequest(c, settings),
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 // banError renders the ban error. When a ban reason is configured it is
@@ -395,14 +544,15 @@ func validateSSOConfig(sso *setting.SSO) error {
 
 // ssoURLValidator wraps SSRF validation: the operator-trusted issuer host is
 // allowlisted, endpoints on other internal hosts are rejected.
-func ssoURLValidator(c *gin.Context, sso *setting.SSO) func(raw string) error {
+func ssoURLValidator(c *gin.Context, sso *setting.SSO) (func(raw string) error, request.SSRFOptions) {
 	allowed := []string{}
 	if u, err := url.Parse(sso.Issuer); err == nil && u.Hostname() != "" {
 		allowed = append(allowed, u.Hostname())
 	}
+	opt := request.SSRFOptions{AllowedHosts: allowed}
 	return func(raw string) error {
-		return request.ValidateExternalURL(c, raw, request.SSRFOptions{AllowedHosts: allowed})
-	}
+		return request.ValidateExternalURL(c, raw, opt)
+	}, opt
 }
 
 func ssoCallbackURL(settings setting.Provider, c *gin.Context) string {
@@ -438,8 +588,8 @@ func ssoDiscovery(c *gin.Context, dep dependency.Dep, sso *setting.SSO) (*auth.O
 		}
 	}
 
-	validate := ssoURLValidator(c, sso)
-	doc, err := fetchOIDCDiscovery(c, dep.RequestClient(), sso.Issuer, validate)
+	validate, ssrfOpt := ssoURLValidator(c, sso)
+	doc, err := fetchOIDCDiscovery(c, dep.RequestClient(request.WithSSRFGuard(ssrfOpt)), sso.Issuer, validate)
 	if err != nil {
 		return nil, err
 	}
@@ -463,10 +613,10 @@ func ssoDiscovery(c *gin.Context, dep dependency.Dep, sso *setting.SSO) (*auth.O
 // signing key is unknown (key rotation).
 func ssoVerifyIDToken(c *gin.Context, dep dependency.Dep, sso *setting.SSO, doc *auth.OIDCDiscovery, idToken, nonce string) (*auth.OIDCIDTokenClaims, error) {
 	jwksKey := "sso_jwks_" + ssoIssuerHash(doc.JWKSURI)
-	validate := ssoURLValidator(c, sso)
+	validate, ssrfOpt := ssoURLValidator(c, sso)
 
 	fetch := func() (*auth.JWKSet, error) {
-		jwks, err := fetchOIDCJWKS(c, dep.RequestClient(), doc.JWKSURI, validate)
+		jwks, err := fetchOIDCJWKS(c, dep.RequestClient(request.WithSSRFGuard(ssrfOpt)), doc.JWKSURI, validate)
 		if err != nil {
 			return nil, err
 		}
@@ -563,7 +713,7 @@ func fetchOIDCJWKS(c *gin.Context, client request.Client, jwksURI string, valida
 
 // exchangeOIDCCode trades the authorization code for tokens at the token
 // endpoint. Client secret is sent via HTTP basic auth (client_secret_basic).
-func exchangeOIDCCode(c *gin.Context, client request.Client, tokenEndpoint, code, redirectURI, clientID, clientSecret string, validate func(raw string) error) (*auth.OIDCTokenResponse, error) {
+func exchangeOIDCCode(c *gin.Context, client request.Client, tokenEndpoint, code, redirectURI, clientID, clientSecret, codeVerifier string, validate func(raw string) error) (*auth.OIDCTokenResponse, error) {
 	if err := validate(tokenEndpoint); err != nil {
 		return nil, err
 	}
@@ -572,6 +722,9 @@ func exchangeOIDCCode(c *gin.Context, client request.Client, tokenEndpoint, code
 		"grant_type":   {"authorization_code"},
 		"code":         {code},
 		"redirect_uri": {redirectURI},
+	}
+	if codeVerifier != "" {
+		form.Set("code_verifier", codeVerifier)
 	}
 	header := http.Header{
 		"Content-Type":  {"application/x-www-form-urlencoded"},
@@ -603,10 +756,10 @@ func exchangeOIDCCode(c *gin.Context, client request.Client, tokenEndpoint, code
 }
 
 // fetchOIDCUserInfo retrieves claims from the userinfo endpoint, used when the
-// ID token omits the email claim.
-func fetchOIDCUserInfo(c *gin.Context, client request.Client, endpoint, accessToken string, validate func(raw string) error) (*auth.OIDCUserInfo, error) {
+// ID token omits the email or group claims.
+func fetchOIDCUserInfo(c *gin.Context, client request.Client, endpoint, accessToken string, validate func(raw string) error) (*auth.OIDCUserInfo, []byte, error) {
 	if err := validate(endpoint); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	header := http.Header{
@@ -622,15 +775,15 @@ func fetchOIDCUserInfo(c *gin.Context, client request.Client, endpoint, accessTo
 		CheckHTTPResponse(http.StatusOK).
 		GetResponse()
 	if err != nil {
-		return nil, fmt.Errorf("userinfo request failed: %w", err)
+		return nil, nil, fmt.Errorf("userinfo request failed: %w", err)
 	}
 
 	var info auth.OIDCUserInfo
 	if err := json.Unmarshal([]byte(resp), &info); err != nil {
-		return nil, fmt.Errorf("malformed userinfo response: %w", err)
+		return nil, nil, fmt.Errorf("malformed userinfo response: %w", err)
 	}
 
-	return &info, nil
+	return &info, []byte(resp), nil
 }
 
 // firstEmailClaim returns the first candidate usable as an email address.

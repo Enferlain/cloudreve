@@ -168,7 +168,7 @@ func WebDAVAuth() gin.HandlerFunc {
 			var err error
 			expectedUser, err = userClient.GetActiveByDavAccount(c, username, password)
 			if err != nil {
-				if username == "" {
+				if username != "" {
 					if u, err := userClient.GetByEmail(c, username); err == nil {
 						// Try login with known user but incorrect password, record audit log
 						SetUserCtxByUser(c, u)
@@ -358,6 +358,14 @@ func IsAdmin() gin.HandlerFunc {
 	}
 }
 
+func delegatedAdminDisabled(c *gin.Context) bool {
+	dep := dependency.FromContext(c)
+	if dep == nil {
+		return false
+	}
+	return dep.SettingProvider().DisableDelegatedAdmin(c)
+}
+
 // IsAdminOrDelegated allows full admins and delegated administrators (groups
 // carrying at least one per-section admin permission bit).
 func IsAdminOrDelegated() gin.HandlerFunc {
@@ -365,6 +373,11 @@ func IsAdminOrDelegated() gin.HandlerFunc {
 		user := inventory.UserFromContext(c)
 		permissions := inventory.EffectiveGroup(user).Permissions
 		if !permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+			if delegatedAdminDisabled(c) {
+				c.JSON(200, serializer.ErrWithDetails(c, serializer.CodeNoPermissionErr, "", nil))
+				c.Abort()
+				return
+			}
 			delegated := false
 			for _, p := range types.DelegatedAdminPermissions() {
 				if permissions.Enabled(int(p)) {
@@ -392,6 +405,11 @@ func AdminSection(sections ...types.GroupPermission) gin.HandlerFunc {
 		user := inventory.UserFromContext(c)
 		permissions := inventory.EffectiveGroup(user).Permissions
 		if !permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+			if delegatedAdminDisabled(c) {
+				c.JSON(200, serializer.ErrWithDetails(c, serializer.CodeNoPermissionErr, "", nil))
+				c.Abort()
+				return
+			}
 			allowed := false
 			for _, p := range sections {
 				if permissions.Enabled(int(p)) {

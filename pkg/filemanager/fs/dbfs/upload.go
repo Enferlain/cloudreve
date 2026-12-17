@@ -518,14 +518,14 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 		}
 	}
 
-	// Remove upload session metadata
-	if err := f.fileClient.RemoveMetadata(ctx, filePrivate.Model, MetadataUploadSessionID, ThumbDisabledKey); err != nil {
-		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to remove upload session metadata", err)
-	}
-
 	if entity == nil {
 		// Given upload session does not exist
 		return nil, nil, nil
+	}
+
+	// Remove upload session metadata
+	if err := f.fileClient.RemoveMetadata(ctx, filePrivate.Model, MetadataUploadSessionID, ThumbDisabledKey); err != nil {
+		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to remove upload session metadata", err)
 	}
 
 	if session != nil && session.LockToken != "" {

@@ -97,7 +97,14 @@ var errUnauthorized = errors.New("unauthorized")
 // Mount registers the MCP endpoint on the master router. It is intentionally
 // outside the cookie session group: agents present a bearer access token.
 func Mount(r gin.IRoutes, dep dependency.Dep) {
-	r.Any(Endpoint, gin.WrapH(NewHandler(tokenAuthenticator{dep: dep}, liveStore{dep: dep})))
+	h := NewHandler(tokenAuthenticator{dep: dep}, liveStore{dep: dep})
+	r.Any(Endpoint, gin.WrapH(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if !dep.SettingProvider().MCPEnabled(req.Context()) {
+			http.Error(w, "MCP access is disabled", http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, req)
+	})))
 }
 
 // NewHandler authenticates every request, then serves a stateless MCP session

@@ -25,6 +25,7 @@ const DrawIOViewer = () => {
   const [src, setSrc] = useState("");
   const [loaded, setLoaded] = useState(false);
   const pp = useRef<HTMLIFrameElement | undefined>();
+  const expectedOriginRef = useRef("");
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
 
   useEffect(() => {
@@ -34,6 +35,7 @@ const DrawIOViewer = () => {
 
     if (!viewerState.open) {
       setSrc("");
+      expectedOriginRef.current = "";
       return;
     }
 
@@ -46,6 +48,11 @@ const DrawIOViewer = () => {
       !supportUpdate.current,
       theme.palette.mode == "dark",
     );
+    try {
+      expectedOriginRef.current = new URL(src, window.location.href).origin;
+    } catch {
+      expectedOriginRef.current = "";
+    }
     setSrc(src);
     window.addEventListener("message", handlePostMessage, false);
     return () => {
@@ -54,7 +61,11 @@ const DrawIOViewer = () => {
   }, [viewerState?.open]);
 
   const handlePostMessage = async (e: MessageEvent) => {
-    console.log("Received PostMessage from " + e.origin, e.data);
+    const targetOrigin = expectedOriginRef.current;
+    if (!targetOrigin || e.origin !== targetOrigin || e.source !== pp.current?.contentWindow) {
+      return;
+    }
+
     let msg;
     try {
       msg = JSON.parse(e.data);
@@ -74,12 +85,20 @@ const DrawIOViewer = () => {
         pp.current?.contentWindow?.postMessage(
           // TODO: use userv config
           JSON.stringify({ action: "configure", config: {} }),
-          "*",
+          targetOrigin,
         );
         break;
       case "remoteInvoke":
         if (pp.current?.contentWindow) {
-          handleRemoteInvoke(pp.current.contentWindow, msg, dispatch, viewerState, supportUpdate.current, instanceID);
+          handleRemoteInvoke(
+            pp.current.contentWindow,
+            targetOrigin,
+            msg,
+            dispatch,
+            viewerState,
+            supportUpdate.current,
+            instanceID,
+          );
         }
         break;
       case "save":
@@ -93,7 +112,7 @@ const DrawIOViewer = () => {
               }),
               modified: false,
             }),
-            "*",
+            targetOrigin,
           );
         } catch {}
         break;
@@ -121,10 +140,10 @@ const DrawIOViewer = () => {
               },
               disableAutoSave: !supportUpdate.current,
             }),
-            "*",
+            targetOrigin,
           );
           if (supportUpdate.current) {
-            pp.current?.contentWindow?.postMessage(JSON.stringify({ action: "remoteInvokeReady" }), "*");
+            pp.current?.contentWindow?.postMessage(JSON.stringify({ action: "remoteInvokeReady" }), targetOrigin);
           }
         } catch {
           onClose();

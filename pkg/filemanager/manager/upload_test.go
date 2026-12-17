@@ -3,6 +3,8 @@ package manager
 import (
 	"context"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,6 +145,36 @@ func TestMarkRangeUploadedMissingSession(t *testing.T) {
 	if all {
 		t.Fatal("missing session reported complete")
 	}
+}
+
+func TestMarkRangeUploadedConcurrentCompletion(t *testing.T) {
+	ctx := context.Background()
+	m := &manager{kv: cache.NewMemoStore("", nil)}
+	session := newRangedSession("concurrent-range", 100)
+	require.NoError(t, m.kv.Set(UploadSessionCachePrefix+"concurrent-range", session, 60))
+
+	// First half uploaded.
+	all, err := m.MarkRangeUploaded(ctx, &session, 0, 50)
+	require.NoError(t, err)
+	require.False(t, all)
+
+	// Concurrent second-half callers: exactly one must win completion.
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := session
+			done, err := m.MarkRangeUploaded(ctx, &s, 50, 50)
+			require.NoError(t, err)
+			if done {
+				winners.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int32(1), winners.Load())
 }
 
 // TestCreateUploadSessionMalformedSession covers externally injected upload

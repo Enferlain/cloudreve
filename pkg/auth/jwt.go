@@ -121,7 +121,7 @@ type tokenAuth struct {
 func (t *tokenAuth) Claims(ctx context.Context, tokenStr string) (*Claims, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		return t.secret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 
 	if err != nil {
 		return nil, fmt.Errorf("invalid token: %w", err)
@@ -138,7 +138,7 @@ func (t *tokenAuth) Claims(ctx context.Context, tokenStr string) (*Claims, error
 func (t *tokenAuth) Refresh(ctx context.Context, refreshToken string) (*Token, error) {
 	token, err := jwt.ParseWithClaims(refreshToken, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		return t.secret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 
 	if err != nil {
 		return nil, fmt.Errorf("invalid refresh token: %w", err)
@@ -204,6 +204,7 @@ func (t *tokenAuth) Refresh(ctx context.Context, refreshToken string) (*Token, e
 		Scopes:             claims.Scopes,
 		ClientID:           claims.ClientID,
 		RefreshTTLOverride: refreshTTLOverride,
+		Revocable:          len(claims.StateHash) > 0,
 	})
 }
 
@@ -221,7 +222,7 @@ func (t *tokenAuth) VerifyAndRetrieveUser(c *gin.Context) (bool, error) {
 
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		return t.secret, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 
 	if err != nil {
 		t.l.Warning("Failed to parse jwt token: %s", err)

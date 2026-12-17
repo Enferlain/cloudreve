@@ -50,9 +50,21 @@ func init() {
 	crontab.Register(setting.CronTypeEntityCollect, func(ctx context.Context) {
 		dep := dependency.FromContext(ctx)
 		l := dep.Logger()
+		// Skip queuing a DB-persisted recycle task when there are no stale
+		// entities, avoiding periodic SQLite writes on an idle NAS.
+		stale, err := dep.FileClient().ListStaleEntitiesBatch(ctx, 0, 1)
+		if err != nil {
+			l.Error("Failed to check stale entities: %s", err)
+			return
+		}
+		if len(stale) == 0 {
+			return
+		}
+
 		t, err := NewEntityRecycleRoutineTask(ctx)
 		if err != nil {
 			l.Error("Failed to create entity recycle routine task: %s", err)
+			return
 		}
 
 		if err := dep.EntityRecycleQueue(ctx).QueueTask(ctx, t); err != nil {

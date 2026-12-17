@@ -39,3 +39,14 @@ func TestWrapNonOverlappingSkipsConcurrentRun(t *testing.T) {
 	wrapped()
 	require.Equal(t, int32(2), runs.Load())
 }
+
+func TestIsDisabledCron(t *testing.T) {
+	require.True(t, isDisabledCron(""))
+	require.True(t, isDisabledCron("   "))
+	require.True(t, isDisabledCron("off"))
+	require.True(t, isDisabledCron("OFF"))
+	require.True(t, isDisabledCron("disabled"))
+	require.True(t, isDisabledCron(" Disabled "))
+	require.False(t, isDisabledCron("@daily"))
+	require.False(t, isDisabledCron("@every 15m"))
+}

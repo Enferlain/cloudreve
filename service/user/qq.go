@@ -144,12 +144,11 @@ func (service *QQCallbackService) Callback(c *gin.Context) {
 		return
 	}
 
-	rawState, ok := dep.KV().Get(service.State)
+	rawState, ok := dep.KV().GetAndDelete(service.State)
 	if !ok {
 		fail("sso_state_expired")
 		return
 	}
-	_ = dep.KV().Delete("", service.State)
 	state, ok := rawState.(ssoState)
 	if !ok {
 		fail("sso_state_expired")
@@ -167,7 +166,7 @@ func (service *QQCallbackService) Callback(c *gin.Context) {
 		}
 	}
 
-	httpClient := dep.RequestClient()
+	httpClient := dep.RequestClient(request.WithSSRFGuard(request.SSRFOptions{}))
 	token, err := qqExchangeCode(c, httpClient, service.Code, qqCallbackURL(settings, c), qq)
 	if err != nil {
 		dep.Logger().Warning("QQ token exchange failed: %s", err)

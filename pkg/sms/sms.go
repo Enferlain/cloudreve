@@ -59,6 +59,7 @@ func SendCode(ctx context.Context, client request.Client, gw *setting.SmsGateway
 			request.WithTimeout(15*time.Second),
 			request.WithHeader(header),
 			request.WithContentLength(int64(body.Len())),
+			request.WithSSRFGuard(request.SSRFOptions{}),
 		).
 		CheckHTTPResponse(http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusNoContent).
 		GetResponse()

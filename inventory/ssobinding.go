@@ -2,6 +2,9 @@ package inventory
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/ssobinding"
@@ -29,9 +32,30 @@ type (
 // SsoProvider enumerates the external sign-in providers that can appear in
 // sso_binding rows.
 const (
-	SsoProviderQQ     = "qq"
-	SsoProviderWeChat = "wechat"
+	SsoProviderQQ         = "qq"
+	SsoProviderWeChat     = "wechat"
+	SsoProviderOIDCPrefix = "oidc:"
 )
+
+// OIDCProviderKey maps a normalized OIDC issuer URL to a deterministic
+// sso_binding provider identifier fitting within the schema's 32-char limit.
+func OIDCProviderKey(issuer string) string {
+	norm := strings.TrimSpace(issuer)
+	norm = strings.TrimSuffix(norm, "/.well-known/openid-configuration")
+	norm = strings.TrimRight(norm, "/")
+	sum := sha256.Sum256([]byte(norm))
+	return SsoProviderOIDCPrefix + hex.EncodeToString(sum[:12])
+}
+
+// OIDCBindingSubject normalizes an OIDC subject to fit within the schema's
+// 128-character subject column while remaining collision-resistant.
+func OIDCBindingSubject(sub string) string {
+	if len(sub) <= 128 {
+		return sub
+	}
+	sum := sha256.Sum256([]byte(sub))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
 
 var (
 	ErrSsoBindingConflict = &BindingConflictError{}

@@ -590,6 +590,10 @@ var DefaultSettings = map[string]string{
 	"sso_scopes":                                 "",
 	"sso_register_enabled":                       "1",
 	"sso_auto_redirect":                          "0",
+	"sso_require_verified_email":                 "1",
+	"sso_auto_link_by_email":                     "0",
+	"sso_allowed_groups":                         "",
+	"sso_group_claim":                            "groups",
 	"qq_connect_enabled":                         "0",
 	"qq_connect_app_id":                          "",
 	"qq_connect_app_secret":                      "",
@@ -770,6 +774,11 @@ var DefaultSettings = map[string]string{
 	"fts_chunk_size":                             "2000",
 	"viewer_default_apps":                        "{}",
 	"expose_user_email":                          "1",
+	"disable_delegated_admin":                    "0",
+	"remote_download_enabled":                    "1",
+	"credits_enabled":                            "1",
+	"mcp_enabled":                                "1",
+	"self_update_enabled":                        "1",
 }
 
 var RedactedSettings = map[string]struct{}{

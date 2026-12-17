@@ -139,6 +139,12 @@ func (c *HTTPClient) Request(method, target string, body io.Reader, opts ...Opti
 		client.Transport = defaultTransport
 	}
 
+	if options.ssrf != nil {
+		base, _ := client.Transport.(*http.Transport)
+		client.Transport = NewSSRFProtectedTransport(base, *options.ssrf)
+		client.CheckRedirect = NewSSRFCheckRedirect(*options.ssrf)
+	}
+
 	// size为0时将body设为nil
 	if options.contentLength == 0 {
 		body = nil
@@ -160,6 +166,15 @@ func (c *HTTPClient) Request(method, target string, body io.Reader, opts ...Opti
 		req *http.Request
 		err error
 	)
+	if options.ssrf != nil && !options.ssrf.Disabled {
+		ctx := options.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ValidateExternalURL(ctx, target, *options.ssrf); err != nil {
+			return &Response{Err: err}
+		}
+	}
 	start := time.Now()
 	if options.ctx != nil {
 		req, err = http.NewRequestWithContext(options.ctx, method, target, body)

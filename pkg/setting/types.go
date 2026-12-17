@@ -96,14 +96,18 @@ type TokenAuth struct {
 
 // SSO holds inbound single sign-on (OIDC consumer) settings.
 type SSO struct {
-	Enabled         bool
-	DisplayName     string
-	Issuer          string
-	ClientID        string
-	ClientSecret    string
-	Scopes          string
-	RegisterEnabled bool
-	AutoRedirect    bool
+	Enabled              bool
+	DisplayName          string
+	Issuer               string
+	ClientID             string
+	ClientSecret         string
+	Scopes               string
+	RegisterEnabled      bool
+	AutoRedirect         bool
+	RequireVerifiedEmail bool
+	AutoLinkByEmail      bool
+	AllowedGroups        []string
+	GroupClaim           string
 }
 
 // QQConnect holds the QQ互联 (connect.qq.com) OAuth2 application config.

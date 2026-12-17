@@ -45,6 +45,7 @@ const Wopi = () => {
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
 
   const _formRef = useRef<HTMLFormElement>(null);
+  const officeFrameRef = useRef<HTMLIFrameElement>(null);
   const submitedRef = useRef<boolean>(false);
 
   const replacedSrc = useMemo(() => {
@@ -57,8 +58,24 @@ const Wopi = () => {
       .replace("darkmode", theme.palette.mode === "dark" ? "2" : "1");
   }, [viewerState?.src, theme]);
 
+  const expectedOriginRef = useRef("");
+  expectedOriginRef.current = useMemo(() => {
+    if (!replacedSrc) {
+      return "";
+    }
+    try {
+      return new URL(replacedSrc, window.location.href).origin;
+    } catch {
+      return "";
+    }
+  }, [replacedSrc]);
+
   const handlePostMessage = (e: MessageEvent) => {
-    console.log("Received PostMessage from " + e.origin, e.data);
+    const expectedOrigin = expectedOriginRef.current;
+    if (!expectedOrigin || e.origin !== expectedOrigin || e.source !== officeFrameRef.current?.contentWindow) {
+      return;
+    }
+
     let msg;
     try {
       msg = JSON.parse(e.data);
@@ -147,6 +164,7 @@ const Wopi = () => {
         )}
         {!loaded && <ViewerLoading />}
         <Box
+          ref={officeFrameRef}
           onLoad={handleIframeOnload}
           component={"iframe"}
           id={"office_frame"}

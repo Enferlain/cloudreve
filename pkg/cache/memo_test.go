@@ -1,10 +1,13 @@
 package cache
 
 import (
-	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
-	"github.com/stretchr/testify/assert"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestNewMemoStore(t *testing.T) {
@@ -145,4 +148,43 @@ func TestMemoStore_GarbageCollect(t *testing.T) {
 	store.GarbageCollect(logging.NewConsoleLogger(logging.LevelDebug))
 	_, ok := store.Get("test")
 	asserts.False(ok)
+}
+
+func TestMemoStore_GetAndDelete(t *testing.T) {
+	asserts := assert.New(t)
+	store := NewMemoStore("", logging.NewConsoleLogger(logging.LevelDebug))
+
+	asserts.NoError(store.Set("once", "secret", 60))
+	val, ok := store.GetAndDelete("once")
+	asserts.True(ok)
+	asserts.Equal("secret", val)
+
+	// Second read fails.
+	val, ok = store.GetAndDelete("once")
+	asserts.False(ok)
+	asserts.Nil(val)
+
+	// Expired entries return false and are removed.
+	store.Store.Store("expired", itemWithTTL{Value: "old", Expires: time.Now().Unix() - 1})
+	val, ok = store.GetAndDelete("expired")
+	asserts.False(ok)
+	asserts.Nil(val)
+	_, stillPresent := store.Store.Load("expired")
+	asserts.False(stillPresent)
+
+	// Only one concurrent caller wins GetAndDelete.
+	asserts.NoError(store.Set("race", "token", 60))
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, ok := store.GetAndDelete("race"); ok && v == "token" {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	asserts.Equal(int32(1), wins.Load())
 }

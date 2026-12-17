@@ -90,6 +90,14 @@ func TestVerifyOIDCIDToken(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("missing subject", func(t *testing.T) {
+		claims := validClaims()
+		claims.Subject = ""
+		token := signConsumerToken(t, pemKey, claims)
+		_, err := VerifyOIDCIDToken(token, "https://idp.example.com", "cloudreve", "nonce-1", jwks)
+		require.ErrorIs(t, err, ErrOIDCInvalidToken)
+	})
+
 	t.Run("adfs profile claims", func(t *testing.T) {
 		claims := validClaims()
 		claims.Email = ""
@@ -117,4 +125,27 @@ func TestOIDCDiscoveryValidate(t *testing.T) {
 	}).Validate())
 
 	require.ErrorIs(t, (&OIDCDiscovery{Issuer: "https://idp.example.com"}).Validate(), ErrOIDCDiscoveryFailed)
+}
+
+func TestExtractClaimStrings(t *testing.T) {
+	pemKey := testRSAKeyPEM(t)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"sub":    "u1",
+		"groups": []string{"family", "admins"},
+		"role":   "member",
+	}).SignedString(func() any {
+		k, err := parseRSAPrivateKey(pemKey)
+		require.NoError(t, err)
+		return k
+	}())
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"family", "admins"}, ExtractJWTClaimStrings(token, "groups"))
+	require.Equal(t, []string{"member"}, ExtractJWTClaimStrings(token, "role"))
+	require.Nil(t, ExtractJWTClaimStrings(token, "missing"))
+	require.Nil(t, ExtractJWTClaimStrings("invalid", "groups"))
+
+	raw := []byte(`{"groups":["alpha"," beta "],"single":"gamma"}`)
+	require.Equal(t, []string{"alpha", "beta"}, ExtractJSONClaimStrings(raw, "groups"))
+	require.Equal(t, []string{"gamma"}, ExtractJSONClaimStrings(raw, "single"))
 }

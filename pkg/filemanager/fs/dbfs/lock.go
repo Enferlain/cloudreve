@@ -99,6 +99,9 @@ func (f *DBFS) Lock(ctx context.Context, d time.Duration, requester *ent.User, z
 }
 
 func (f *DBFS) Unlock(ctx context.Context, tokens ...string) error {
+	if _, bypass := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !bypass && f.user != nil {
+		return f.ls.UnlockOwned(time.Now(), f.user.ID, tokens...)
+	}
 	return f.ls.Unlock(time.Now(), tokens...)
 }
 
@@ -113,11 +116,18 @@ func (f *DBFS) acquireByPath(ctx context.Context, duration time.Duration,
 	// Prepare lock details for each file
 	lockDetails := make([]lock.LockDetails, 0, len(locks))
 	lockedRequest := make([]*LockByPath, 0, len(locks))
+	lockOwnerID := 0
+	if requester != nil {
+		lockOwnerID = requester.ID
+	} else if f.user != nil {
+		lockOwnerID = f.user.ID
+	}
 	for _, l := range locks {
 		ns, root, lKey := lockTupleFromUri(l.Uri, f.user, f.hasher)
 		ld := lock.LockDetails{
 			Owner: lock.Owner{
 				Application: application,
+				UserID:      lockOwnerID,
 			},
 			Ns:        ns,
 			Root:      root,
