@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/schema"
 	"github.com/cloudreve/Cloudreve/v4/ent/ssobinding"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 )
@@ -133,6 +134,6 @@ func (c *ssoBindingClient) Bind(ctx context.Context, userID int, provider, subje
 func (c *ssoBindingClient) Unbind(ctx context.Context, userID int, provider string) error {
 	_, err := c.client.SsoBinding.Delete().
 		Where(ssobinding.UserID(userID), ssobinding.Provider(provider)).
-		Exec(ctx)
+		Exec(schema.SkipSoftDelete(ctx))
 	return err
 }

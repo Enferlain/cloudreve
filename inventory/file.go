@@ -18,6 +18,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent/predicate"
 	"github.com/cloudreve/Cloudreve/v4/ent/schema"
 	"github.com/cloudreve/Cloudreve/v4/ent/share"
+	"github.com/cloudreve/Cloudreve/v4/ent/sharepurchase"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
@@ -814,37 +815,53 @@ func (f *fileClient) DeleteNodes(ctx context.Context, nodes []FileDeleteNode, op
 
 	hardDeleteCtx := schema.SkipSoftDelete(ctx)
 	for i, group := range fileGroups {
-		// 4. Delete shares/metadata/directlinks/ACL entries referencing this batch.
-		if _, err := f.client.Share.Delete().
-			Where(func(s *sql.Selector) {
-				s.Where(sql.InInts(s.C(share.FileColumn), chunks[i]...))
-			}).
-			Exec(ctx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete shares of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.Metadata.Delete().Where(metadata.FileIDIn(chunks[i]...)).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete metadata of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.DirectLink.Delete().Where(directlink.FileIDIn(chunks[i]...)).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete direct links of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.AclEntry.Delete().Where(aclentry.FileIDIn(chunks[i]...)).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete ACL entries of files %v: %w", group, err)
-		}
-
-		// 5. Delete files.
-		if _, err := f.client.File.Delete().Where(group).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete files %v: %w", group, err)
+		if err := f.deleteFileBatchArtifacts(hardDeleteCtx, group, chunks[i]); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	return staleEntityIDs, storageReduced, nil
 }
 
+func (f *fileClient) deleteFileBatchArtifacts(hardDeleteCtx context.Context, group predicate.File, chunk []int) error {
+	// Delete SharePurchases before hard-deleting Shares to satisfy share_purchases.share_id FK.
+	if _, err := f.client.SharePurchase.Delete().
+		Where(sharepurchase.HasShareWith(func(s *sql.Selector) {
+			s.Where(sql.InInts(s.C(share.FileColumn), chunk...))
+		})).
+		Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete share purchases of files %v: %w", group, err)
+	}
+
+	if _, err := f.client.Share.Delete().
+		Where(func(s *sql.Selector) {
+			s.Where(sql.InInts(s.C(share.FileColumn), chunk...))
+		}).
+		Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete shares of files %v: %w", group, err)
+	}
+
+	if _, err := f.client.Metadata.Delete().Where(metadata.FileIDIn(chunk...)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete metadata of files %v: %w", group, err)
+	}
+
+	if _, err := f.client.DirectLink.Delete().Where(directlink.FileIDIn(chunk...)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete direct links of files %v: %w", group, err)
+	}
+
+	if _, err := f.client.AclEntry.Delete().Where(aclentry.FileIDIn(chunk...)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete ACL entries of files %v: %w", group, err)
+	}
+
+	if _, err := f.client.File.Delete().Where(group).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete files %v: %w", group, err)
+	}
+
+	return nil
+}
+
 func (f *fileClient) DeleteByUser(ctx context.Context, uid int) error {
+	ctx = schema.SkipSoftDelete(ctx)
 	batchSize := capPageSize(f.maxSQlParam, math.MaxInt, 10)
 	for {
 		files, err := f.client.File.Query().
@@ -940,30 +957,8 @@ func (f *fileClient) Delete(ctx context.Context, files []*ent.File, options *typ
 	)
 
 	for i, group := range fileGroups {
-		// 4. Delete shares/metadata/directlinks if needed;
-		if _, err := f.client.Share.Delete().
-			Where(func(s *sql.Selector) {
-				s.Where(sql.InInts(s.C(share.FileColumn), chunks[i]...))
-			}).
-			Exec(ctx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete shares of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.Metadata.Delete().Where(metadata.FileIDIn(chunks[i]...)).Exec(schema.SkipSoftDelete(ctx)); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete metadata of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.DirectLink.Delete().Where(directlink.FileIDIn(chunks[i]...)).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete direct links of files %v: %w", group, err)
-		}
-
-		if _, err := f.client.AclEntry.Delete().Where(aclentry.FileIDIn(chunks[i]...)).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete ACL entries of files %v: %w", group, err)
-		}
-
-		// 5. Delete files.
-		if _, err := f.client.File.Delete().Where(group).Exec(hardDeleteCtx); err != nil {
-			return nil, nil, fmt.Errorf("failed to delete files %v: %w", group, err)
+		if err := f.deleteFileBatchArtifacts(hardDeleteCtx, group, chunks[i]); err != nil {
+			return nil, nil, err
 		}
 	}
 

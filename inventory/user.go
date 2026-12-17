@@ -14,14 +14,22 @@ import (
 	"time"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/aclentry"
+	"github.com/cloudreve/Cloudreve/v4/ent/credittxn"
 	"github.com/cloudreve/Cloudreve/v4/ent/davaccount"
 	"github.com/cloudreve/Cloudreve/v4/ent/file"
+	"github.com/cloudreve/Cloudreve/v4/ent/fsevent"
 	"github.com/cloudreve/Cloudreve/v4/ent/groupmembership"
 	"github.com/cloudreve/Cloudreve/v4/ent/oauthgrant"
 	"github.com/cloudreve/Cloudreve/v4/ent/passkey"
+	"github.com/cloudreve/Cloudreve/v4/ent/paymentorder"
 	"github.com/cloudreve/Cloudreve/v4/ent/schema"
+	"github.com/cloudreve/Cloudreve/v4/ent/share"
+	"github.com/cloudreve/Cloudreve/v4/ent/sharepurchase"
+	"github.com/cloudreve/Cloudreve/v4/ent/ssobinding"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/ent/user"
+	"github.com/cloudreve/Cloudreve/v4/ent/usergrant"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
@@ -348,27 +356,84 @@ func (c *userClient) MarkPasskeyUsed(ctx context.Context, uid int, keyId string)
 }
 
 func (c *userClient) Delete(ctx context.Context, uid int) error {
+	hardDeleteCtx := schema.SkipSoftDelete(ctx)
+
 	// Dav accounts
-	if _, err := c.client.DavAccount.Delete().Where(davaccount.OwnerID(uid)).Exec(schema.SkipSoftDelete(ctx)); err != nil {
+	if _, err := c.client.DavAccount.Delete().Where(davaccount.OwnerID(uid)).Exec(hardDeleteCtx); err != nil {
 		return fmt.Errorf("failed to delete dav accounts: %w", err)
 	}
 
 	// Passkeys
-	if _, err := c.client.Passkey.Delete().Where(passkey.UserID(uid)).Exec(schema.SkipSoftDelete(ctx)); err != nil {
+	if _, err := c.client.Passkey.Delete().Where(passkey.UserID(uid)).Exec(hardDeleteCtx); err != nil {
 		return fmt.Errorf("failed to delete passkeys: %w", err)
 	}
 
 	// Tasks
-	if _, err := c.client.Task.Delete().Where(task.UserTasks(uid)).Exec(ctx); err != nil {
+	if _, err := c.client.Task.Delete().Where(task.UserTasks(uid)).Exec(hardDeleteCtx); err != nil {
 		return fmt.Errorf("failed to delete tasks: %w", err)
 	}
 
 	// OAuth grants
-	if _, err := c.client.OAuthGrant.Delete().Where(oauthgrant.UserID(uid)).Exec(schema.SkipSoftDelete(ctx)); err != nil {
+	if _, err := c.client.OAuthGrant.Delete().Where(oauthgrant.UserID(uid)).Exec(hardDeleteCtx); err != nil {
 		return fmt.Errorf("failed to delete oauth grants: %w", err)
 	}
 
-	return c.client.User.DeleteOneID(uid).Exec(schema.SkipSoftDelete(ctx))
+	// SSO bindings (allows subsequent re-provisioning if still authorized by IdP)
+	if _, err := c.client.SsoBinding.Delete().Where(ssobinding.UserID(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete sso bindings: %w", err)
+	}
+
+	// Additional group memberships
+	if _, err := c.client.GroupMembership.Delete().Where(groupmembership.UserID(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete group memberships: %w", err)
+	}
+
+	// Expiring user grants
+	if _, err := c.client.UserGrant.Delete().Where(usergrant.UserID(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete user grants: %w", err)
+	}
+
+	// Credit ledger entries
+	if _, err := c.client.CreditTxn.Delete().Where(credittxn.UserID(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete credit txns: %w", err)
+	}
+
+	// Payment orders
+	if _, err := c.client.PaymentOrder.Delete().Where(paymentorder.UserID(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete payment orders: %w", err)
+	}
+
+	// Share purchases referencing either this buyer or shares owned by this user
+	if _, err := c.client.SharePurchase.Delete().
+		Where(sharepurchase.Or(
+			sharepurchase.BuyerID(uid),
+			sharepurchase.HasShareWith(share.HasUserWith(user.ID(uid))),
+		)).
+		Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete share purchases: %w", err)
+	}
+
+	// Remaining shares created by this user (including soft-deleted or multi-file shares)
+	if _, err := c.client.Share.Delete().Where(share.HasUserWith(user.ID(uid))).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete shares: %w", err)
+	}
+
+	// Ephemeral FS event subscriptions
+	if _, err := c.client.FsEvent.Delete().Where(fsevent.UserFsevent(uid)).Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete fs events: %w", err)
+	}
+
+	// Explicit user-subject ACL entries on other users' files
+	if _, err := c.client.AclEntry.Delete().
+		Where(aclentry.SubjectTypeEQ(aclentry.SubjectTypeUser), aclentry.SubjectID(uid)).
+		Exec(hardDeleteCtx); err != nil {
+		return fmt.Errorf("failed to delete user acl entries: %w", err)
+	}
+
+	// Note: Entity.CreatedBy and GiftCode.UsedByID use ON DELETE SET NULL so
+	// blobs uploaded by a collaborator into shared folders and gift-code
+	// redemption records remain intact.
+	return c.client.User.DeleteOneID(uid).Exec(hardDeleteCtx)
 }
 
 func (c *userClient) ApplyStorageDiff(ctx context.Context, diffs StorageDiff) error {
