@@ -47,19 +47,30 @@ type TableReport struct {
 	TargetChecksum  string
 }
 
+// RepairedMetadataRecord identifies a metadata row repaired during migration
+// when RepairMediaMetadata is enabled. User metadata values are intentionally
+// omitted to avoid leaking sensitive content into reports or logs.
+type RepairedMetadataRecord struct {
+	ID  int64
+	Key string
+}
+
 // Report summarizes an entire migration run.
 type Report struct {
-	Tables             []TableReport
-	SourceUserStorage  int64
-	TargetUserStorage  int64
-	SourceEntityBytes  int64
-	TargetEntityBytes  int64
-	SourceFileBytes    int64
-	TargetFileBytes    int64
-	Committed          bool
-	DryRun             bool
-	ExtraSQLiteTables  []string
-	SourceHasActiveWAL bool
+	Tables                []TableReport
+	SourceUserStorage     int64
+	TargetUserStorage     int64
+	SourceEntityBytes     int64
+	TargetEntityBytes     int64
+	SourceFileBytes       int64
+	TargetFileBytes       int64
+	Committed             bool
+	DryRun                bool
+	ExtraSQLiteTables     []string
+	SourceHasActiveWAL    bool
+	RepairMediaMetadata   bool
+	RepairedMetadata      []RepairedMetadataRecord
+	RepairedMetadataByKey map[string]int64
 }
 
 func tableHasColumn(tbl *schema.Table, name string) bool {
@@ -156,6 +167,60 @@ func verifyMigratedData(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tables []
 		}
 	}
 
+	return nil
+}
+
+// verifyRepairedMetadataRows confirms every intentionally repaired metadata row
+// was preserved in PostgreSQL with its expected key (never silently dropped).
+func verifyRepairedMetadataRows(ctx context.Context, pgTx *sql.Tx, repaired []RepairedMetadataRecord) error {
+	const batchSize = 5000
+	expected := make(map[int64]string, len(repaired))
+	ids := make([]int64, 0, len(repaired))
+	for _, rec := range repaired {
+		if _, dup := expected[rec.ID]; !dup {
+			expected[rec.ID] = rec.Key
+			ids = append(ids, rec.ID)
+		}
+	}
+
+	found := 0
+	for i := 0; i < len(ids); i += batchSize {
+		end := min(i+batchSize, len(ids))
+		chunk := ids[i:end]
+		rows, err := pgTx.QueryContext(ctx, `SELECT id, name FROM metadata WHERE id = ANY($1)`, pq.Array(chunk))
+		if err != nil {
+			return fmt.Errorf("verify repaired metadata rows: %w", err)
+		}
+		for rows.Next() {
+			var (
+				id   int64
+				name string
+			)
+			if err := rows.Scan(&id, &name); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan repaired metadata row: %w", err)
+			}
+			want, ok := expected[id]
+			if !ok {
+				rows.Close()
+				return fmt.Errorf("unexpected metadata row id=%d in repair verification", id)
+			}
+			if name != want {
+				rows.Close()
+				return fmt.Errorf("repaired metadata key mismatch for id=%d: want %q got %q", id, want, name)
+			}
+			found++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate repaired metadata rows: %w", err)
+		}
+		rows.Close()
+	}
+
+	if found != len(expected) {
+		return fmt.Errorf("repaired metadata row count mismatch: expected %d rows preserved, found %d", len(expected), found)
+	}
 	return nil
 }
 

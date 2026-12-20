@@ -36,13 +36,14 @@ import (
 
 // Options configures a SQLite-to-PostgreSQL migration run.
 type Options struct {
-	SQLitePath       string
-	PostgresURL      string
-	DryRun           bool
-	AllowWAL         bool
-	AllowExtraTables bool
-	ParentBatchSize  int
-	Logf             func(format string, args ...any)
+	SQLitePath          string
+	PostgresURL         string
+	DryRun              bool
+	AllowWAL            bool
+	AllowExtraTables    bool
+	RepairMediaMetadata bool
+	ParentBatchSize     int
+	Logf                func(format string, args ...any)
 }
 
 // Run executes the offline SQLite-to-PostgreSQL migration and verification.
@@ -68,7 +69,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("stat SQLite DB %q: %w", opts.SQLitePath, err)
 	}
 
-	rep := &Report{DryRun: opts.DryRun}
+	rep := &Report{DryRun: opts.DryRun, RepairMediaMetadata: opts.RepairMediaMetadata}
 	if info, err := os.Stat(opts.SQLitePath + "-wal"); err == nil && info.Size() > 0 {
 		rep.SourceHasActiveWAL = true
 		if !opts.AllowWAL {
@@ -153,11 +154,21 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		reportsByName[tbl.Name] = tr
 
 		selfRefCols := selfReferenceColumns(tbl)
-		copied, updatedParents, err := copyTable(ctx, sqDB, pgTx, tbl, selfRefCols, opts.ParentBatchSize)
+		copied, updatedParents, repaired, err := copyTable(ctx, sqDB, pgTx, tbl, selfRefCols, opts.ParentBatchSize, opts.RepairMediaMetadata)
 		if err != nil {
 			return nil, fmt.Errorf("copy table %s: %w", tbl.Name, err)
 		}
 		tr.TwoPassParents = updatedParents
+		if len(repaired) > 0 {
+			if rep.RepairedMetadataByKey == nil {
+				rep.RepairedMetadataByKey = make(map[string]int64)
+			}
+			for _, rec := range repaired {
+				rep.RepairedMetadata = append(rep.RepairedMetadata, rec)
+				rep.RepairedMetadataByKey[rec.Key]++
+			}
+			logf("Repaired %d malformed media metadata value(s) in %s (values omitted from log)", len(repaired), tbl.Name)
+		}
 		logf("Copied %s: %d rows", tbl.Name, copied)
 	}
 
@@ -174,6 +185,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	logf("Verifying row counts, IDs, soft-deletes, sequences, and accounting totals...")
 	if err := verifyMigratedData(ctx, sqDB, pgTx, tables, sqliteSeq, reportsByName); err != nil {
 		return nil, fmt.Errorf("verification failed: %w", err)
+	}
+	if len(rep.RepairedMetadata) > 0 {
+		if err := verifyRepairedMetadataRows(ctx, pgTx, rep.RepairedMetadata); err != nil {
+			return nil, fmt.Errorf("verification failed: %w", err)
+		}
 	}
 	if err := verifyTotals(ctx, sqDB, pgTx, rep); err != nil {
 		return nil, fmt.Errorf("verification failed: %w", err)
@@ -405,28 +421,33 @@ type deferredSelfRef struct {
 	parentID int64
 }
 
-func copyTable(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tbl *schema.Table, selfRefCols map[string]bool, batchSize int) (int64, int64, error) {
+func copyTable(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tbl *schema.Table, selfRefCols map[string]bool, batchSize int, repairMediaMetadata bool) (int64, int64, []RepairedMetadataRecord, error) {
 	colNames := make([]string, len(tbl.Columns))
 	quotedCols := make([]string, len(tbl.Columns))
 	idIdx := -1
+	nameIdx := -1
 	for i, c := range tbl.Columns {
 		colNames[i] = c.Name
 		quotedCols[i] = pq.QuoteIdentifier(c.Name)
 		if c.Name == "id" {
 			idIdx = i
 		}
+		if c.Name == "name" {
+			nameIdx = i
+		}
 	}
+	isMetadataTable := tbl.Name == "metadata"
 
 	selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(quotedCols, ", "), pq.QuoteIdentifier(tbl.Name))
 	rows, err := sq.QueryContext(ctx, selectSQL)
 	if err != nil {
-		return 0, 0, fmt.Errorf("query SQLite: %w", err)
+		return 0, 0, nil, fmt.Errorf("query SQLite: %w", err)
 	}
 	defer rows.Close()
 
 	copyStmt, err := pgTx.PrepareContext(ctx, pq.CopyIn(tbl.Name, colNames...))
 	if err != nil {
-		return 0, 0, fmt.Errorf("prepare COPY IN: %w", err)
+		return 0, 0, nil, fmt.Errorf("prepare COPY IN: %w", err)
 	}
 
 	rawVals := make([]any, len(tbl.Columns))
@@ -436,34 +457,68 @@ func copyTable(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tbl *schema.Table,
 	}
 	converted := make([]any, len(tbl.Columns))
 	deferred := make([]deferredSelfRef, 0)
+	var repaired []RepairedMetadataRecord
 
 	var count int64
 	for rows.Next() {
 		if err := rows.Scan(scanDest...); err != nil {
 			_ = copyStmt.Close()
-			return count, 0, fmt.Errorf("scan SQLite row %d: %w", count+1, err)
+			return count, 0, repaired, fmt.Errorf("scan SQLite row %d: %w", count+1, err)
+		}
+
+		metaKey := ""
+		if repairMediaMetadata && isMetadataTable && nameIdx >= 0 && rawVals[nameIdx] != nil {
+			switch v := rawVals[nameIdx].(type) {
+			case string:
+				metaKey = v
+			case []byte:
+				metaKey = string(v)
+			}
 		}
 
 		for i, col := range tbl.Columns {
-			val, err := convertSQLiteValue(tbl.Name, col, rawVals[i])
-			if err != nil {
-				_ = copyStmt.Close()
-				return count, 0, fmt.Errorf("convert %s.%s (row %d): %w", tbl.Name, col.Name, count+1, err)
+			var (
+				val         any
+				wasRepaired bool
+			)
+			if isMetadataTable && col.Name == "value" && rawVals[i] != nil {
+				val, wasRepaired, err = convertMetadataValueStrictOrRepair(rawVals[i], metaKey, repairMediaMetadata)
+				if err != nil {
+					_ = copyStmt.Close()
+					return count, 0, repaired, fmt.Errorf("convert %s.%s (row %d): %w", tbl.Name, col.Name, count+1, err)
+				}
+				if wasRepaired {
+					var rowID int64
+					if idIdx >= 0 {
+						rowID, err = convertInt64(rawVals[idIdx])
+						if err != nil {
+							_ = copyStmt.Close()
+							return count, 0, repaired, fmt.Errorf("read %s.id (row %d): %w", tbl.Name, count+1, err)
+						}
+					}
+					repaired = append(repaired, RepairedMetadataRecord{ID: rowID, Key: metaKey})
+				}
+			} else {
+				val, err = convertSQLiteValue(tbl.Name, col, rawVals[i])
+				if err != nil {
+					_ = copyStmt.Close()
+					return count, 0, repaired, fmt.Errorf("convert %s.%s (row %d): %w", tbl.Name, col.Name, count+1, err)
+				}
 			}
 			if selfRefCols[col.Name] && val != nil {
 				if idIdx < 0 {
 					_ = copyStmt.Close()
-					return count, 0, fmt.Errorf("self-referencing table %s has no id column", tbl.Name)
+					return count, 0, repaired, fmt.Errorf("self-referencing table %s has no id column", tbl.Name)
 				}
 				parentID, err := convertInt64(rawVals[i])
 				if err != nil {
 					_ = copyStmt.Close()
-					return count, 0, err
+					return count, 0, repaired, err
 				}
 				rowID, err := convertInt64(rawVals[idIdx])
 				if err != nil {
 					_ = copyStmt.Close()
-					return count, 0, err
+					return count, 0, repaired, err
 				}
 				deferred = append(deferred, deferredSelfRef{id: rowID, colName: col.Name, parentID: parentID})
 				converted[i] = nil
@@ -474,20 +529,20 @@ func copyTable(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tbl *schema.Table,
 
 		if _, err := copyStmt.ExecContext(ctx, converted...); err != nil {
 			_ = copyStmt.Close()
-			return count, 0, fmt.Errorf("COPY row %d: %w", count+1, err)
+			return count, 0, repaired, fmt.Errorf("COPY row %d: %w", count+1, err)
 		}
 		count++
 	}
 	if err := rows.Err(); err != nil {
 		_ = copyStmt.Close()
-		return count, 0, fmt.Errorf("iterate SQLite rows: %w", err)
+		return count, 0, repaired, fmt.Errorf("iterate SQLite rows: %w", err)
 	}
 	if _, err := copyStmt.ExecContext(ctx); err != nil {
 		_ = copyStmt.Close()
-		return count, 0, fmt.Errorf("flush COPY IN: %w", err)
+		return count, 0, repaired, fmt.Errorf("flush COPY IN: %w", err)
 	}
 	if err := copyStmt.Close(); err != nil {
-		return count, 0, fmt.Errorf("close COPY IN: %w", err)
+		return count, 0, repaired, fmt.Errorf("close COPY IN: %w", err)
 	}
 
 	// Pass 2: apply deferred self-referencing foreign keys with full FK checks active.
@@ -502,14 +557,14 @@ func copyTable(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tbl *schema.Table,
 				end := min(i+batchSize, len(items))
 				chunk := items[i:end]
 				if err := applySelfRefBatch(ctx, pgTx, tbl.Name, col, chunk); err != nil {
-					return count, updated, err
+					return count, updated, repaired, err
 				}
 				updated += int64(len(chunk))
 			}
 		}
 	}
 
-	return count, updated, nil
+	return count, updated, repaired, nil
 }
 
 func applySelfRefBatch(ctx context.Context, pgTx *sql.Tx, table, col string, batch []deferredSelfRef) error {

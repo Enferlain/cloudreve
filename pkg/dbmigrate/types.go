@@ -207,6 +207,70 @@ func convertUUID(raw any) (string, error) {
 	}
 }
 
+// repairableMediaMetadataKeys restricts --repair-media-metadata strictly to
+// recognized free-text music metadata keys extracted by pkg/mediameta/music.go
+// (via dhowden/tag). Filenames, paths, credentials, settings, permissions, and
+// all other metadata keys remain under strict UTF-8 / NUL validation.
+var repairableMediaMetadataKeys = map[string]bool{
+	"music:title":         true,
+	"music:album":         true,
+	"music:artist":        true,
+	"music:album_artists": true,
+	"music:composer":      true,
+	"music:genre":         true,
+}
+
+func isRepairableMediaMetadataKey(key string) bool {
+	return repairableMediaMetadataKeys[key]
+}
+
+// sanitizeMediaMetaText mirrors mediameta.SanitizeText without pulling
+// pkg/filemanager or dhowden/tag into pkg/dbmigrate. Valid UTF-8 strings
+// without embedded NUL bytes are returned unchanged.
+func sanitizeMediaMetaText(s string) string {
+	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) {
+		return s
+	}
+	cleaned := strings.ReplaceAll(s, "\x00", "")
+	if utf8.ValidString(cleaned) {
+		return cleaned
+	}
+	return strings.ToValidUTF8(cleaned, "\uFFFD")
+}
+
+// convertMetadataValueStrictOrRepair validates metadata.value strictly by
+// default, and only when repair is explicitly enabled and metaKey is in
+// repairableMediaMetadataKeys replaces invalid UTF-8 with U+FFFD and strips
+// embedded NUL bytes. It returns (sanitized, wasRepaired, err).
+func convertMetadataValueStrictOrRepair(raw any, metaKey string, repair bool) (string, bool, error) {
+	if raw == nil {
+		return "", false, nil
+	}
+	var s string
+	switch v := raw.(type) {
+	case string:
+		s = v
+	case []byte:
+		s = string(v)
+	case int64:
+		s = strconv.FormatInt(v, 10)
+	case float64:
+		s = strconv.FormatFloat(v, 'g', -1, 64)
+	default:
+		return "", false, fmt.Errorf("unexpected string source type %T", raw)
+	}
+	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) {
+		return s, false, nil
+	}
+	if !repair || !isRepairableMediaMetadataKey(metaKey) {
+		if !utf8.ValidString(s) {
+			return "", false, fmt.Errorf("invalid UTF-8 in metadata.value")
+		}
+		return "", false, fmt.Errorf("NUL byte found in metadata.value (unsupported by PostgreSQL text)")
+	}
+	return sanitizeMediaMetaText(s), true, nil
+}
+
 func convertString(raw any, table, col string) (string, error) {
 	var s string
 	switch v := raw.(type) {

@@ -123,6 +123,8 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
   - Fix hardcoded `aria-label="Close"` and missing `t`/`locale` memo deps in `TaskList.tsx`.
 - `frontend/public/locales/hu-HU/application.json`: Refine `fileManager.auto` (`"Automatikus"`).
 - `docs/database-recovery-and-pg-migration.md`, `docs/nixos-deployment.md`: Recommend `PGPASSWORD`/`~/.pgpass` for `migrate-pg` and document PostgreSQL 18 systemd ordering and `task_retention_days` defaults.
+- `pkg/mediameta/music.go`, `pkg/mediameta/music_test.go`, `pkg/filemanager/manager/mediameta.go`: Add `SanitizeText` to ensure extracted media metadata is valid UTF-8 and NUL-free before persistence (preserving valid UTF-8 unchanged and using `U+FFFD` replacement when legacy encoding is unspecified, such as ID3v1, or malformed in ID3v2/Vorbis/MP4).
+- `pkg/dbmigrate/{migrate.go,types.go,verify.go,migrate_test.go}`, `cmd/migrate_pg.go`: Add opt-in `--repair-media-metadata` flag (default remains strict) restricting `U+FFFD` / NUL repair strictly to recognized `music:*` free-text keys (`title`, `album`, `artist`, `album_artists`, `composer`, `genre`) in `metadata.value`, preserving valid values and all rows, verifying every repaired `(id, name)` in PostgreSQL, and reporting IDs/keys/counts without exposing user metadata values.
 
 ## Rebase Notes
 

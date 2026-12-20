@@ -2,13 +2,17 @@ package dbmigrate
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -363,4 +367,155 @@ func TestPostgres18MigrationEndToEnd(t *testing.T) {
 	tCount, err := pgEnt.Task.Query().Count(ctx)
 	require.NoError(t, err)
 	require.Equal(t, numTasks, tCount)
+}
+
+func fileSHA256(t *testing.T, p string) string {
+	t.Helper()
+	f, err := os.Open(p)
+	require.NoError(t, err)
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	require.NoError(t, err)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestConvertMetadataValueStrictOrRepair(t *testing.T) {
+	// Valid UTF-8 (Hungarian + emoji) preserved unchanged in both modes.
+	valid := "Árvíztűrő tükörfúrógép 🎵"
+	got, rep, err := convertMetadataValueStrictOrRepair(valid, "music:title", false)
+	require.NoError(t, err)
+	require.False(t, rep)
+	require.Equal(t, valid, got)
+
+	// Default strict mode rejects invalid UTF-8 and NUL even on music:* keys.
+	_, _, err = convertMetadataValueStrictOrRepair([]byte("T\xfcz"), "music:title", false)
+	require.ErrorContains(t, err, "invalid UTF-8 in metadata.value")
+	_, _, err = convertMetadataValueStrictOrRepair("A\x00B", "music:artist", false)
+	require.ErrorContains(t, err, "NUL byte found in metadata.value")
+
+	// Repair mode fixes all recognized music:* text keys.
+	for _, key := range []string{"music:title", "music:album", "music:artist", "music:album_artists", "music:composer", "music:genre"} {
+		got, rep, err := convertMetadataValueStrictOrRepair([]byte("T\x00\xfcz"), key, true)
+		require.NoError(t, err, key)
+		require.True(t, rep, key)
+		require.True(t, utf8.ValidString(got), key)
+		require.Equal(t, "T\uFFFDz", got, key)
+	}
+
+	// Non-music metadata keys stay strictly validated even when repair is enabled.
+	for _, key := range []string{"custom:note", "exif:make", "sys:share"} {
+		_, _, err := convertMetadataValueStrictOrRepair([]byte("bad\xffval"), key, true)
+		require.ErrorContains(t, err, "invalid UTF-8 in metadata.value", key)
+	}
+}
+
+func TestPostgres18RepairMediaMetadata(t *testing.T) {
+	pgURL := os.Getenv("CLOUDREVE_TEST_PG_URL")
+	if pgURL == "" {
+		t.Skip("CLOUDREVE_TEST_PG_URL not set; skipping live PostgreSQL repair test")
+	}
+
+	ctx := context.Background()
+	sqPath, _ := buildSyntheticSQLiteDB(t, 10, 10, 5)
+
+	// Insert valid Hungarian music metadata, malformed legacy ID3v1-style
+	// bytes in music:{title,album,artist}, embedded NUL in music:composer,
+	// and one malformed non-music metadata row.
+	sqDB, err := sql.Open("sqlite", "file:"+sqPath)
+	require.NoError(t, err)
+	var fileID, fileID2 int64
+	require.NoError(t, sqDB.QueryRowContext(ctx, `SELECT id FROM files WHERE type = 0 ORDER BY id LIMIT 1`).Scan(&fileID))
+	require.NoError(t, sqDB.QueryRowContext(ctx, `SELECT id FROM files WHERE type = 0 AND id != ? ORDER BY id LIMIT 1`, fileID).Scan(&fileID2))
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	res, err := sqDB.ExecContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'music:title', ?, 1, ?)`, now, now, "Érvényes cím 🎵", fileID)
+	require.NoError(t, err)
+	validID, _ := res.LastInsertId()
+
+	res, err = sqDB.ExecContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'music:title', ?, 1, ?)`, now, now, []byte("M\xe1ria dal"), fileID2)
+	require.NoError(t, err)
+	badTitleID, _ := res.LastInsertId()
+
+	res, err = sqDB.ExecContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'music:album', ?, 1, ?)`, now, now, []byte("T\xfcz"), fileID)
+	require.NoError(t, err)
+	badAlbumID, _ := res.LastInsertId()
+
+	var badArtistID int64
+	require.NoError(t, sqDB.QueryRowContext(ctx, `SELECT id FROM metadata WHERE file_id = ? AND name = 'music:artist'`, fileID2).Scan(&badArtistID))
+	_, err = sqDB.ExecContext(ctx, `UPDATE metadata SET value = ? WHERE id = ?`, []byte("Sz\xf6veg\xedr\xf3"), badArtistID)
+	require.NoError(t, err)
+
+	res, err = sqDB.ExecContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'music:composer', ?, 1, ?)`, now, now, "Bach\x00J.S.", fileID)
+	require.NoError(t, err)
+	nulComposerID, _ := res.LastInsertId()
+
+	res, err = sqDB.ExecContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'custom:note', ?, 1, ?)`, now, now, []byte("bad\xffnote"), fileID)
+	require.NoError(t, err)
+	badCustomID, _ := res.LastInsertId()
+	require.NoError(t, sqDB.Close())
+
+	shaBefore := fileSHA256(t, sqPath)
+
+	// 1. Default strict mode must reject malformed music metadata.
+	_, err = Run(ctx, Options{SQLitePath: sqPath, PostgresURL: pgURL})
+	require.ErrorContains(t, err, "invalid UTF-8 in metadata.value")
+
+	// 2. Repair mode must STILL reject malformed non-music metadata keys.
+	_, err = Run(ctx, Options{SQLitePath: sqPath, PostgresURL: pgURL, RepairMediaMetadata: true})
+	require.ErrorContains(t, err, "invalid UTF-8 in metadata.value")
+	// Both rejected runs must leave the source SQLite DB byte-for-byte unchanged.
+	require.Equal(t, shaBefore, fileSHA256(t, sqPath))
+
+	// Remove the non-music malformed row and re-run with RepairMediaMetadata=true.
+	sqDB, err = sql.Open("sqlite", "file:"+sqPath)
+	require.NoError(t, err)
+	_, err = sqDB.ExecContext(ctx, `DELETE FROM metadata WHERE id = ?`, badCustomID)
+	require.NoError(t, err)
+	require.NoError(t, sqDB.Close())
+
+	shaBeforeRepair := fileSHA256(t, sqPath)
+	rep, err := Run(ctx, Options{SQLitePath: sqPath, PostgresURL: pgURL, RepairMediaMetadata: true})
+	require.NoError(t, err)
+	require.True(t, rep.Committed)
+
+	// Source SQLite DB must remain byte-for-byte unchanged.
+	require.Equal(t, shaBeforeRepair, fileSHA256(t, sqPath))
+	_ = shaBefore
+
+	// Verify aggregate counts and repaired row IDs/keys.
+	require.Len(t, rep.RepairedMetadata, 4)
+	require.Equal(t, map[string]int64{
+		"music:title":    1,
+		"music:album":    1,
+		"music:artist":   1,
+		"music:composer": 1,
+	}, rep.RepairedMetadataByKey)
+	gotIDs := make(map[int64]string, len(rep.RepairedMetadata))
+	for _, rec := range rep.RepairedMetadata {
+		gotIDs[rec.ID] = rec.Key
+	}
+	require.Equal(t, "music:title", gotIDs[badTitleID])
+	require.Equal(t, "music:album", gotIDs[badAlbumID])
+	require.Equal(t, "music:artist", gotIDs[badArtistID])
+	require.Equal(t, "music:composer", gotIDs[nulComposerID])
+	_, validRepaired := gotIDs[validID]
+	require.False(t, validRepaired, "valid UTF-8 metadata row must not be reported as repaired")
+
+	// Verify rows in PostgreSQL 18.7 (none deleted, valid unchanged, malformed replaced with U+FFFD).
+	pgDB, err := sql.Open("postgres", pgURL)
+	require.NoError(t, err)
+	defer pgDB.Close()
+
+	var gotValid, gotTitle, gotAlbum, gotArtist, gotComposer string
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE id = $1`, validID).Scan(&gotValid))
+	require.Equal(t, "Érvényes cím 🎵", gotValid)
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE id = $1`, badTitleID).Scan(&gotTitle))
+	require.Equal(t, "M\uFFFDria dal", gotTitle)
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE id = $1`, badAlbumID).Scan(&gotAlbum))
+	require.Equal(t, "T\uFFFDz", gotAlbum)
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE id = $1`, badArtistID).Scan(&gotArtist))
+	require.Equal(t, "Sz\uFFFDveg\uFFFDr\uFFFD", gotArtist)
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE id = $1`, nulComposerID).Scan(&gotComposer))
+	require.Equal(t, "BachJ.S.", gotComposer)
 }
