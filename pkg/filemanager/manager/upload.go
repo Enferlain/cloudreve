@@ -789,13 +789,35 @@ func (m *UploadSentinelCheckTask) Do(ctx context.Context) (task.Status, error) {
 		// Upload already completed and cleared its placeholder upload session ID.
 		return task.StatusCompleted, nil
 	}
+	if state.Session.Props != nil && state.Session.Props.UploadSessionID != "" &&
+		entity.UploadSessionID().String() != state.Session.Props.UploadSessionID {
+		// Entity no longer belongs to this upload session.
+		return task.StatusCompleted, nil
+	}
 
 	if state.Session.Props != nil && state.Session.Props.Uri != nil && state.Session.Props.UploadSessionID != "" {
-		if err := fm.CancelUploadSession(ctx, state.Session.Props.Uri, state.Session.Props.UploadSessionID); err == nil {
+		cancelErr := fm.CancelUploadSession(ctx, state.Session.Props.Uri, state.Session.Props.UploadSessionID)
+		if cancelErr == nil {
 			return task.StatusCompleted, nil
-		} else {
-			l.Debug("Sentinel CancelUploadSession for entity [%d] returned %s, falling back to blob delete.", state.Session.EntityID, err)
 		}
+
+		// Re-check entity state before any destructive fallback so a racing
+		// upload completion or transient DB error can never delete a live blob.
+		refreshed, gerr := fm.fs.GetEntity(ctx, state.Session.EntityID)
+		if gerr != nil {
+			if ent.IsNotFound(gerr) {
+				return task.StatusCompleted, nil
+			}
+			return task.StatusError, fmt.Errorf("sentinel cancel failed (%w) and entity re-check failed: %v", cancelErr, gerr)
+		}
+		if refreshed.UploadSessionID() == nil || refreshed.UploadSessionID().String() != state.Session.Props.UploadSessionID {
+			l.Info("Upload sentinel check [%d] aborted: entity [%d] is no longer owned by session %q.", m.ID(), state.Session.EntityID, state.Session.Props.UploadSessionID)
+			return task.StatusCompleted, nil
+		}
+		if inventory.IsTransientDBError(cancelErr) {
+			return task.StatusError, fmt.Errorf("sentinel CancelUploadSession hit transient DB error: %w", cancelErr)
+		}
+		l.Debug("Sentinel CancelUploadSession for entity [%d] returned %s, falling back to blob delete.", state.Session.EntityID, cancelErr)
 	}
 
 	_, d, err := fm.getEntityPolicyDriver(ctx, entity, nil)

@@ -2,7 +2,7 @@
 
 This guide documents safe, operator-controlled recovery steps for the existing production SQLite database (`953.3 MiB`, Ryzen 2200G / 4 cores) and offline migration to PostgreSQL 18 using `cloudreve migrate-pg`.
 
-> **Important:** Nothing in this build automatically discards, resets, or replays existing task records. All cleanup, replay, and migration actions below are explicitly operator-initiated after backing up the database.
+> **Important:** Nothing in this build automatically *discards* or *resets* failed/error task records, and retention cleanup (`task_cleanup`) is disabled by default (`0`). However, on startup Cloudreve's resumable queues (`MediaMetadataQueue`, `EntityRecycleQueue`, `IoIntenseQueue`, `RemoteDownloadQueue`) **do automatically resume** any tasks currently in `queued`, `processing`, or `suspending` state. Review those rows (especially non-`media_meta` tasks) before starting against a production database after an unclean shutdown.
 
 ## 1. Safe Inspection & Recovery Strategy for Existing Tasks
 

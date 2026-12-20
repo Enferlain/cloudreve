@@ -257,6 +257,23 @@ func (m *manager) recycleEntityBatch(ctx context.Context, force bool, entities [
 		return nil
 	}
 
+	if !force {
+		// Safety guard for restart/retry replay: never delete physical blobs or
+		// DB rows for entities that are still (or have been re-)referenced.
+		unreferenced := make([]fs.Entity, 0, len(entities))
+		for _, e := range entities {
+			if e.ReferenceCount() > 0 {
+				m.l.Warning("Skipping recycle of entity %d because reference_count=%d > 0", e.ID(), e.ReferenceCount())
+				continue
+			}
+			unreferenced = append(unreferenced, e)
+		}
+		entities = unreferenced
+		if len(entities) == 0 {
+			return nil
+		}
+	}
+
 	// Group entities by policy ID
 	entityGroup := lo.GroupBy(entities, func(entity fs.Entity) int {
 		return entity.PolicyID()
