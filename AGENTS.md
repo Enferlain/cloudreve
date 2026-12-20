@@ -20,6 +20,8 @@ Guide for working in this repository (`Enferlain/cloudreve`), a hardened private
 | `nix/package.nix`, `flake.nix`, `flake.lock` | Reproducible Nix package (`cloudreve`, `frontend`) and `nixosModules.default` (`services.cloudreve-hardened`). |
 | `docs/` | Upstream docs plus fork-specific `docs/nixos-deployment.md`. |
 | `desktop/`, `android/`, `cli/` | Upstream subprojects (excluded from the Nix server build). |
+| `.beads/`, `.agents/` | Beads (`bd`) local issue DB/config and project agent skills (`beads`). |
+| `openspec/` | OpenSpec (`spec-driven`) specs (`specs/`), active/archived changes (`changes/`), and `config.yaml`. |
 
 ## Available Tools & Environment Notes
 
@@ -29,6 +31,7 @@ Checked in this workspace:
 - `yarn` — **caveat:** `command -v yarn` currently resolves to `/mnt/c/Program Files/nodejs/yarn` on this machine. Inside Nix builds, `fetchYarnDeps` + `yarnConfigHook` runs offline against `frontend/yarn.lock` (`packageManager` is `yarn@1.22.22`).
 - `nix` (`2.35.6`) — flakes enabled (`flake.lock` pinned).
 - `git`, `rg` (ripgrep).
+- `bd` (Beads CLI, `/home/imi/.local/bin/bd`) and `openspec` (`/home/imi/.local/share/pnpm/openspec`).
 - `govulncheck` — not installed globally in PATH; run via `nix shell` or `go run golang.org/x/vuln/cmd/govulncheck@latest -mode=binary ./result/bin/cloudreve` when auditing.
 - Remotes: `origin` (`https://github.com/Enferlain/cloudreve`), `upstream` (`https://github.com/Dvorinka/cloudreve.git`).
 
@@ -70,6 +73,9 @@ nix build "git+file://$tmp/src#default" --no-link
 
 ## Working Conventions & Guardrails
 
+- **Task & change tracking:**
+  - Use **Beads (`bd`)** for durable issue/task tracking, blockers, dependencies, and persistent project notes (`bd ready`, `bd update <id> --claim`, `bd close <id>`, `bd remember`; see the managed Beads sections below).
+  - Use **OpenSpec** (`openspec/`, `spec-driven` schema) for non-trivial changes that need a proposal, design, delta specs, and tasks before coding (`openspec/changes/` while active, archived into `openspec/specs/` once complete). Use the OpenSpec skills (`openspec`, `openspec-explore`, `openspec-propose`, `openspec-apply-change`, `openspec-update-change`, `openspec-sync-specs`, `openspec-archive-change`).
 - **Track fork divergence:** Whenever you add a fork-only patch, fix a bug ahead of upstream, or drop a change after rebasing on `upstream/master`, update [`FORK_CHANGES.md`](FORK_CHANGES.md).
 - **Security invariants:**
   - Never weaken backend authorization or ACL checks to work around frontend gating.
