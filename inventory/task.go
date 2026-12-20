@@ -162,9 +162,10 @@ func (c *taskClient) HideByIDs(ctx context.Context, ownerID int, ids ...int) err
 
 func (c *taskClient) DeleteBy(ctx context.Context, args *DeleteTaskArgs) error {
 	hardDeleteCtx := schema.SkipSoftDelete(ctx)
+	afterID := 0
 	for {
 		query := c.client.Task.Query().
-			Where(task.CreatedAtLTE(args.NotAfter)).
+			Where(task.IDGT(afterID), task.CreatedAtLTE(args.NotAfter)).
 			Order(ent.Asc(task.FieldID)).
 			Limit(deleteBatchLimit)
 
@@ -182,7 +183,20 @@ func (c *taskClient) DeleteBy(ctx context.Context, args *DeleteTaskArgs) error {
 		if len(ids) == 0 {
 			return nil
 		}
-		if _, err := c.client.Task.Delete().Where(task.IDIn(ids...)).Exec(hardDeleteCtx); err != nil {
+		afterID = ids[len(ids)-1]
+
+		// Reapply all eligibility predicates on DELETE so tasks that changed
+		// status/type (e.g. retried completed -> queued) between ID selection
+		// and deletion are never removed.
+		del := c.client.Task.Delete().
+			Where(task.IDIn(ids...), task.CreatedAtLTE(args.NotAfter))
+		if len(args.Status) > 0 {
+			del.Where(task.StatusIn(args.Status...))
+		}
+		if len(args.Types) > 0 {
+			del.Where(task.TypeIn(args.Types...))
+		}
+		if _, err := del.Exec(hardDeleteCtx); err != nil {
 			return err
 		}
 		if len(ids) < deleteBatchLimit {
