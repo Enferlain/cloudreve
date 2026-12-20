@@ -37,6 +37,7 @@ export interface Option {
   onToast: (type: MessageColor, msg: string) => void;
   onPoolEmpty?: () => void;
   onProactiveFileAdded?: (uploaders: Base[]) => void;
+  onEnumerationProgress?: (state: { active: boolean; files: number; bytes: number }) => void;
 }
 
 export { SelectType };
@@ -171,12 +172,14 @@ export default class UploadManager {
       // Some mobile pickers deliver multi-selections via several `change`
       // events; the first resolve would swallow the rest. Accumulate and
       // resolve once the picker goes quiet (#3571).
-      let files: File[] = [];
+      const files: File[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
       input.onchange = (ev: Event) => {
         const target = ev.target as HTMLInputElement;
         if (target?.files?.length) {
-          files = files.concat(Array.from(target.files));
+          for (let i = 0; i < target.files.length; i++) {
+            files.push(target.files[i]);
+          }
         }
         clearTimeout(timer);
         timer = setTimeout(() => this.addFiles(files, dst, resolve, reject), 400);
@@ -291,11 +294,21 @@ export default class UploadManager {
       if (!shouldAccept) {
         return;
       }
-      const items = await getAllFileEntries(e.dataTransfer!.items);
-      const uploaders = await new Promise<Base[]>((resolve, reject) =>
-        this.addFiles(items, this.currentPath as string, resolve, reject),
-      );
-      this.o.onProactiveFileAdded?.(uploaders);
+      this.o.onEnumerationProgress?.({ active: true, files: 0, bytes: 0 });
+      try {
+        const items = await getAllFileEntries(e.dataTransfer!.items, (files, bytes) => {
+          this.o.onEnumerationProgress?.({ active: true, files, bytes });
+        });
+        if (items.length === 0) {
+          return;
+        }
+        const uploaders = await new Promise<Base[]>((resolve, reject) =>
+          this.addFiles(items, this.currentPath as string, resolve, reject),
+        );
+        this.o.onProactiveFileAdded?.(uploaders);
+      } finally {
+        this.o.onEnumerationProgress?.({ active: false, files: 0, bytes: 0 });
+      }
     }
   };
 }

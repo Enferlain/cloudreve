@@ -265,11 +265,43 @@ async function readAllDirectoryEntries(directoryReader: FileSystemDirectoryReade
   return entries;
 }
 
-// Drop handler function to get all files
-export async function getAllFileEntries(dataTransferItemList: DataTransferItemList): Promise<File[]> {
+export type EnumerationProgressCallback = (discoveredFiles: number, discoveredBytes: number) => void;
+
+const ENUM_FILE_BATCH_SIZE = 32;
+const ENUM_QUEUE_COMPACT_THRESHOLD = 4096;
+const ENUM_PROGRESS_INTERVAL_MS = 120;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+// Drop handler function to get all files. Uses an index-based FIFO queue
+// (avoiding O(n^2) Array.shift on 90k–300k entries), bounded concurrent file
+// resolution, periodic event-loop yields, and throttled progress callbacks.
+export async function getAllFileEntries(
+  dataTransferItemList: DataTransferItemList,
+  onProgress?: EnumerationProgressCallback,
+): Promise<File[]> {
   const fileEntries: File[] = [];
+  let totalBytes = 0;
+  let lastReport = Date.now();
+  let lastYield = lastReport;
+
+  const report = (force = false) => {
+    if (!onProgress) {
+      return;
+    }
+    const now = Date.now();
+    if (force || now - lastReport >= ENUM_PROGRESS_INTERVAL_MS) {
+      lastReport = now;
+      onProgress(fileEntries.length, totalBytes);
+    }
+  };
+
   // Use BFS to traverse entire directory/file structure
-  const queue: (FileSystemEntry | null)[] = [];
+  let queue: (FileSystemEntry | null)[] = [];
+  let head = 0;
+
   // Unfortunately dataTransferItemList is not iterable i.e. no forEach
   for (let i = 0; i < dataTransferItemList.length; i++) {
     const fileEntry = dataTransferItemList[i].webkitGetAsEntry();
@@ -277,28 +309,65 @@ export async function getAllFileEntries(dataTransferItemList: DataTransferItemLi
       const file = dataTransferItemList[i].getAsFile();
       if (file) {
         fileEntries.push(file);
+        totalBytes += file.size > 0 ? file.size : 0;
       }
       continue;
     }
 
     queue.push(fileEntry);
   }
-  while (queue.length > 0) {
-    const entry = queue.shift();
+  report(true);
+
+  const fileBatch: FileSystemFileEntry[] = [];
+  const flushFileBatch = async () => {
+    if (fileBatch.length === 0) {
+      return;
+    }
+    const batch = fileBatch.splice(0, fileBatch.length);
+    const resolved = await Promise.all(batch.map((entry) => readFilePromise(entry, entry.fullPath)));
+    for (let i = 0; i < resolved.length; i++) {
+      const f = resolved[i];
+      if (f) {
+        fileEntries.push(f);
+        totalBytes += f.size > 0 ? f.size : 0;
+      }
+    }
+    report();
+  };
+
+  while (head < queue.length) {
+    const entry = queue[head++];
+    if (head >= ENUM_QUEUE_COMPACT_THRESHOLD && head * 2 >= queue.length) {
+      queue = queue.slice(head);
+      head = 0;
+    }
     if (!entry) {
       continue;
     }
     if (entry.isFile) {
-      const f = await readFilePromise(entry as FileSystemFileEntry, entry.fullPath);
-      if (f) {
-        fileEntries.push(f);
+      fileBatch.push(entry as FileSystemFileEntry);
+      if (fileBatch.length >= ENUM_FILE_BATCH_SIZE) {
+        await flushFileBatch();
       }
     } else if (entry.isDirectory) {
       const reader = (entry as FileSystemDirectoryEntry).createReader();
       const entries: FileSystemEntry[] = await readAllDirectoryEntries(reader);
-      queue.push(...entries);
+      for (let i = 0; i < entries.length; i++) {
+        queue.push(entries[i]);
+      }
+      report();
+    }
+
+    const now = Date.now();
+    if (now - lastYield >= ENUM_PROGRESS_INTERVAL_MS) {
+      await flushFileBatch();
+      lastYield = Date.now();
+      await yieldToEventLoop();
     }
   }
+
+  await flushFileBatch();
+  report(true);
   return fileEntries;
 }
 

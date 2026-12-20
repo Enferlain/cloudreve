@@ -40,6 +40,9 @@ export default function MoreActions({
   const { t } = useTranslation("application", { keyPrefix: "uploader" });
   const [concurrentDialog, setConcurrentDialog] = useState(false);
   const [overwrite, setOverwrite] = useState(SessionManager.getWithFallback(UserSettings.UploadOverwrite));
+  const [notifyComplete, setNotifyComplete] = useState(
+    SessionManager.getWithFallback(UserSettings.UploadNotifyComplete),
+  );
   const actionClicked = (next: () => void) => () => {
     onClose();
     next();
@@ -49,6 +52,14 @@ export default function MoreActions({
     SessionManager.set(UserSettings.UploadOverwrite, val);
     uploadManager.overwrite = val;
     setOverwrite(val);
+  };
+
+  const toggleNotifyComplete = (val: boolean) => {
+    SessionManager.set(UserSettings.UploadNotifyComplete, val);
+    setNotifyComplete(val);
+    if (val && typeof Notification !== "undefined" && Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
   };
 
   const open = Boolean(anchorEl);
@@ -119,8 +130,15 @@ export default function MoreActions({
         text: t("setConcurrent"),
         divider: false,
       },
+      {
+        tooltip: t("notifyOnCompleteTooltip"),
+        onClick: () => toggleNotifyComplete(!notifyComplete),
+        icon: notifyComplete ? <Checkmark /> : <Icon />,
+        text: t("notifyOnComplete"),
+        divider: false,
+      },
     ],
-    [useAvgSpeed, setUseAvgSpeed, sorter, setSorter, filter, setFilter, cleanFinished, overwrite],
+    [useAvgSpeed, setUseAvgSpeed, sorter, setSorter, filter, setFilter, cleanFinished, overwrite, notifyComplete],
   );
 
   const onConcurrentLimitSave = (val: string) => {

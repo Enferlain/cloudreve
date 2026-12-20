@@ -8,7 +8,9 @@ export interface QueueContent {
 }
 
 export class Pool {
-  queue: Array<QueueContent> = [];
+  queue: Array<QueueContent | undefined> = [];
+  private queueHead = 0;
+  private checking = false;
   processing: Array<QueueContent> = [];
   onPoolEmpty?: () => void;
 
@@ -17,6 +19,10 @@ export class Pool {
     onPoolEmpty?: () => void,
   ) {
     this.onPoolEmpty = onPoolEmpty;
+  }
+
+  public get pendingCount(): number {
+    return this.queue.length - this.queueHead;
   }
 
   enqueue(uploader: Base) {
@@ -31,23 +37,43 @@ export class Pool {
   }
 
   release(item: QueueContent) {
-    this.processing = this.processing.filter((v) => v !== item);
-    if (this.queue.length === 0 && this.processing.length === 0) {
-      this.onPoolEmpty?.();
+    const idx = this.processing.indexOf(item);
+    if (idx > -1) {
+      this.processing.splice(idx, 1);
     }
-    this.check();
+    if (!this.checking) {
+      if (this.pendingCount > 0) {
+        this.check();
+      } else if (this.processing.length === 0) {
+        this.compactQueue();
+        this.onPoolEmpty?.();
+      }
+    }
+  }
+
+  private compactQueue() {
+    if (this.queueHead === 0) {
+      return;
+    }
+    if (this.queueHead >= this.queue.length) {
+      this.queue.length = 0;
+      this.queueHead = 0;
+      return;
+    }
+    if (this.queueHead >= 1024 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    }
   }
 
   run(item: QueueContent) {
-    this.queue = this.queue.filter((v) => v !== item);
     if (
       this.processing.findIndex(
         (v) => v.uploader.task.dst == item.uploader.task.dst && v.uploader.task.file.name == item.uploader.task.name,
       ) > -1
     ) {
-      // 找到重名任务
+      // Duplicate active task name in the same destination.
       item.reject(new ProcessingTaskDuplicatedError());
-      this.release(item);
       return;
     }
 
@@ -65,10 +91,29 @@ export class Pool {
   }
 
   check() {
-    const processingNum = this.processing.length;
-    const availableNum = Math.max(0, this.limit - processingNum);
-    this.queue.slice(0, availableNum).forEach((item) => {
-      this.run(item);
-    });
+    if (this.checking) {
+      return;
+    }
+    this.checking = true;
+    let progressed = false;
+    try {
+      while (this.processing.length < this.limit && this.queueHead < this.queue.length) {
+        const idx = this.queueHead++;
+        const item = this.queue[idx];
+        // Clear popped slot immediately so completed/canceled tasks are GC-eligible.
+        this.queue[idx] = undefined;
+        this.compactQueue();
+        if (item) {
+          progressed = true;
+          this.run(item);
+        }
+      }
+      if (progressed && this.pendingCount === 0 && this.processing.length === 0) {
+        this.compactQueue();
+        this.onPoolEmpty?.();
+      }
+    } finally {
+      this.checking = false;
+    }
   }
 }

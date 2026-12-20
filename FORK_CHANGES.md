@@ -49,6 +49,12 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - `pkg/webdav/webdav.go`, `pkg/webdav/webdav_test.go`, `pkg/filemanager/lock/memlock.go`, `pkg/filemanager/fs/dbfs/lock.go`: Ranged WebDAV PUT session handling and lock ownership fixes.
 - `pkg/filemanager/manager/upload.go`, `pkg/filemanager/fs/dbfs/upload.go`, `service/explorer/upload.go`: Upload completion concurrency, chunk validation, and stale/abandoned placeholder handling.
 - `pkg/filemanager/driver/local/local.go`, `pkg/filemanager/driver/local/local_test.go`: `os.OpenRoot` local storage containment and empty-ancestor cleanup inside the open root.
+- `frontend/src/component/Uploader/` (`UploadProgressBanner.tsx`, `TaskListIconButton.tsx`, `Uploader.tsx`, `Popup/TaskList.tsx`, `Popup/MoreActions.tsx`, `stats.ts`, `core/index.ts`, `core/uploader/{base,chunk}.ts`, `core/utils/{helper,pool}.ts`), `frontend/src/component/Frame/NavBar/TopAppBar.tsx`, `frontend/src/redux/globalStateSlice.ts`, `frontend/src/session/index.ts`, `frontend/public/locales/en-US/application.json`:
+  - Persistent, compact aggregate upload progress banner and enhanced top-bar progress ring accessible everywhere on desktop and mobile.
+  - Explicit phase distinctions (`enumerating`, `preparing`, `transferring`, `finalizing`, `paused`, `completed`, `completed_with_errors`), persistent dismissible completion summary, optional opt-in browser/toast completion notification (`upload_notify_complete`), and explicit separation of upload completion from background server metadata processing.
+  - Deduplication-aware network speed & ETA (`rapid_uploaded` and resumed baseline bytes excluded from `networkBytes` so logical bytes never produce fake transfer speeds/ETAs).
+  - 90k–300k scale fixes: $O(1)$ FIFO `Pool` queue, $O(n)$ batched BFS directory enumeration with progress yields, `logLevel: "WARN"`, lazy `CancelToken` allocation, bounded `Virtuoso` height, single-pass stats reuse in `TaskList`, and scalar-archived finished/canceled task compaction (`MAX_RETAINED_FINISHED_TASKS = 500`, keeping all active/failed/resumable tasks).
+  - Tests: `frontend/src/component/Uploader/stats.test.ts`, `frontend/src/component/Uploader/scale.test.ts`.
 
 ### 4. Collaborative `shared_with_me` ACL Fixes (`cd287f05`)
 - `pkg/filemanager/fs/dbfs/sharewithme_navigator.go`: Eager-load `inventory.LoadUserGroup{}` alongside `inventory.LoadFileUser{}` in `resolveSharedRoot` and `Children` so owner group / `storage_policy` resolves properly.

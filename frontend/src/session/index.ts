@@ -34,6 +34,7 @@ export enum UserSettings {
   TaskSorter = "task_sorter",
   GalleryWidth = "gallery_width",
   UploadOverwrite = "upload_overwrite",
+  UploadNotifyComplete = "upload_notify_complete",
   TimeZone = "time_zone",
   TreeViewAutoExpand = "tree_view_auto_expand",
   FolderClickAction = "folder_click_action",
@@ -72,6 +73,7 @@ export const UserSettingsDefault: { [key: string]: unknown } = {
   ],
   [UserSettings.GalleryWidth]: 220,
   [UserSettings.UploadOverwrite]: false,
+  [UserSettings.UploadNotifyComplete]: false,
   [UserSettings.TimeZone]: "Asia/Shanghai",
   [UserSettings.TreeViewAutoExpand]: true,
   [UserSettings.FolderClickAction]: "open",
@@ -167,6 +169,7 @@ export class Manager {
   public getWithFallback(key: UserSettings.ConcurrentLimit): number;
   public getWithFallback(key: UserSettings.UseAvgSpeed): boolean;
   public getWithFallback(key: UserSettings.UploadOverwrite): boolean;
+  public getWithFallback(key: UserSettings.UploadNotifyComplete): boolean;
   public getWithFallback(key: UserSettings.TreeViewAutoExpand): boolean;
   public getWithFallback(key: UserSettings.FolderClickAction): string;
   public getWithFallback(key: UserSettings.SubtitleStyle): StoredSubtitleStyle;

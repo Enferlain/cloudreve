@@ -1,5 +1,5 @@
 // 所有 Uploader 的基类
-import axios, { CanceledError, CancelTokenSource } from "axios";
+import { CanceledError, CancelTokenSource } from "axios";
 import { EncryptionCipher, PolicyType } from "../../../../api/explorer.ts";
 import CrUri from "../../../../util/uri.ts";
 import { createUploadSession, deleteUploadSession } from "../api";
@@ -78,14 +78,28 @@ export default abstract class Base {
   public status: Status = Status.added;
   public error?: Error;
   public progress?: UploadProgress;
+  // True when materialized via server-side dedup (rapid_uploaded) with zero network transfer.
+  public rapidUploaded = false;
+  // Bytes already present in chunkProgress from a resumed session before this run started.
+  public resumedBaselineBytes = 0;
 
   public id = ++Base.id;
   private static id = 0;
 
   protected logger: Logger;
   protected subscriber: UploadHandlers;
-  // 用于取消请求
-  protected cancelToken: CancelTokenSource = CancelToken.source();
+  // Lazily allocated so 90k–300k queued tasks do not eagerly allocate Promises.
+  private _cancelToken?: CancelTokenSource;
+  private canceled = false;
+  protected get cancelToken(): CancelTokenSource {
+    if (!this._cancelToken) {
+      this._cancelToken = CancelToken.source();
+      if (this.canceled) {
+        this._cancelToken.cancel();
+      }
+    }
+    return this._cancelToken;
+  }
 
   public lastTime = Date.now();
   public startTime = Date.now();
@@ -133,6 +147,10 @@ export default abstract class Base {
   };
 
   public run = async () => {
+    if (this.canceled || this.status === Status.canceled) {
+      this.status = Status.canceled;
+      return;
+    }
     this.logger.info("Start upload task, create upload session...");
     this.transit(Status.preparing);
     const cachedInfo = utils.getResumeCtx(this.task, this.logger);
@@ -180,6 +198,7 @@ export default abstract class Base {
       // Instant upload: server materialized the file from an identical
       // existing entity — nothing to transfer.
       this.logger.info("Rapid upload: identical content already exists on server");
+      this.rapidUploaded = true;
       this.progress = {
         total: this.getProgressInfoItem(this.task.size, this.task.size),
       };
@@ -204,6 +223,9 @@ export default abstract class Base {
 
     this.transit(Status.processing);
     await this.upload();
+    if (this.status !== Status.finishing) {
+      this.transit(Status.finishing);
+    }
     await this.afterUpload();
     utils.removeResumeCtx(this.task, this.logger);
     this.progress = {
@@ -224,7 +246,8 @@ export default abstract class Base {
       return;
     }
 
-    this.cancelToken.cancel();
+    this.canceled = true;
+    this._cancelToken?.cancel();
     await this.cancelUploadSession();
     this.transit(Status.canceled);
   };
@@ -240,7 +263,10 @@ export default abstract class Base {
   };
 
   protected reset = () => {
-    this.cancelToken = axios.CancelToken.source();
+    this._cancelToken = undefined;
+    this.canceled = false;
+    this.rapidUploaded = false;
+    this.resumedBaselineBytes = 0;
     this.progress = {
       total: {
         size: 0,

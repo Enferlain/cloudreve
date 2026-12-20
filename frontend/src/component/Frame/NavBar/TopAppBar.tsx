@@ -114,7 +114,7 @@ const TopAppBar = () => {
           }}
           spacing={isMobile ? 1 : 0}
         >
-          {!isMobile && <TaskListIconButton />}
+          <TaskListIconButton />
           {musicPlayer && <MusicPlayer />}
           {!isMobile ? (
             <>

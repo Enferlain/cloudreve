@@ -80,6 +80,30 @@ export interface UploadProgressTotal {
   canceledFiles?: number;
   resumableFiles?: number;
   activeFiles?: number;
+  queuedFiles?: number;
+  preparingFiles?: number;
+  transferringFiles?: number;
+  finalizingFiles?: number;
+  rapidUploadedFiles?: number;
+  rapidUploadedSize?: number;
+  networkBytes?: number;
+  networkSpeed?: number;
+  etaSeconds?: number | null;
+  elapsedSeconds?: number;
+  archivedFiles?: number;
+  enumeratingFiles?: number;
+  enumeratingBytes?: number;
+  phase?:
+    | "idle"
+    | "enumerating"
+    | "preparing"
+    | "transferring"
+    | "finalizing"
+    | "paused"
+    | "completed"
+    | "completed_with_errors";
+  batchSettled?: boolean;
+  summaryDismissed?: boolean;
   percent?: number;
 }
 

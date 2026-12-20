@@ -12,15 +12,26 @@ import {
 import { useAppDispatch, useAppSelector } from "../../redux/hooks.ts";
 import { refreshFileList, updateUserCapacity } from "../../redux/thunks/filemanager.ts";
 import SessionManager, { UserSettings } from "../../session";
+import { sizeToString } from "../../util";
 import useActionDisplayOpt from "../FileManager/ContextMenu/useActionDisplayOpt.ts";
 import { FileManagerIndex } from "../FileManager/FileManager.tsx";
 import UploadManager, { SelectType } from "./core";
 import { UploaderError } from "./core/errors";
-import Base from "./core/uploader/base.ts";
+import Base, { Status } from "./core/uploader/base.ts";
 import { DropFileBackground } from "./DropFile.tsx";
 import PasteUploadDialog from "./PasteUploadDialog.tsx";
 import TaskList from "./Popup/TaskList.tsx";
-import { computeUploadStats } from "./stats.ts";
+import UploadProgressBanner from "./UploadProgressBanner.tsx";
+import {
+  ArchivedUploadStats,
+  archiveTaskIntoStats,
+  compactUploaders,
+  computeUploadStats,
+  emptyArchivedStats,
+  EnumerationState,
+  UploadSpeedTracker,
+  UploadStats,
+} from "./stats.ts";
 
 let _dragCounter = 0;
 
@@ -32,6 +43,16 @@ const Uploader = () => {
   const { enqueueSnackbar } = useSnackbar();
   const [uploaders, setUploaders] = useState<Base[]>([]);
   const uploadersRef = useRef<Base[]>([]);
+  const archivedStatsRef = useRef<ArchivedUploadStats>(emptyArchivedStats());
+  const speedTrackerRef = useRef<UploadSpeedTracker>(new UploadSpeedTracker());
+  const enumerationRef = useRef<EnumerationState>({ active: false, files: 0, bytes: 0 });
+  const summaryDismissedRef = useRef<boolean>(false);
+  const prevSettledRef = useRef<boolean>(false);
+  const batchIdRef = useRef<number>(0);
+  const notifiedBatchIdRef = useRef<number>(0);
+  const lastStatsKeyRef = useRef<string>("");
+  const publishStatsRef = useRef<() => void>(() => {});
+  const [statsState, setStatsState] = useState<UploadStats>(() => computeUploadStats([]));
   const [dropBgOpen, setDropBgOpen] = useState(false);
 
   const uploadEnabled = useRef<boolean>(false);
@@ -58,6 +79,140 @@ const Uploader = () => {
     uploadEnabled.current = displayOpt.showUpload ?? false;
   }, [parent, displayOpt.showUpload, exclidrawOpen, markdownOpen]);
 
+  const fireCompletionNotification = useCallback(
+    (stats: UploadStats) => {
+      if (!SessionManager.getWithFallback(UserSettings.UploadNotifyComplete)) {
+        return;
+      }
+      if (notifiedBatchIdRef.current === batchIdRef.current) {
+        return;
+      }
+      notifiedBatchIdRef.current = batchIdRef.current;
+
+      const nonCanceled = Math.max(0, stats.totalFiles - stats.canceledFiles);
+      const hasIssues = stats.phase !== "completed";
+      const title = hasIssues ? t("uploader.phaseCompletedWithErrors") : t("uploader.phaseCompleted");
+      const body = hasIssues
+        ? t("uploader.notificationIssuesBody", {
+            finished: stats.finishedFiles.toLocaleString(),
+            total: nonCanceled.toLocaleString(),
+            failed: stats.failedFiles.toLocaleString(),
+            interrupted: stats.resumableFiles.toLocaleString(),
+            canceled: stats.canceledFiles.toLocaleString(),
+          })
+        : t("uploader.notificationCompletedBody", {
+            finished: stats.finishedFiles.toLocaleString(),
+            total: nonCanceled.toLocaleString(),
+            size: sizeToString(stats.succeededSize),
+          });
+
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification(title, { body });
+          return;
+        } catch {
+          // Fall through to in-app snackbar when browser blocks Notification construction.
+        }
+      }
+      enqueueSnackbar(`${title}: ${body}`, { variant: hasIssues ? "warning" : "success" });
+    },
+    [enqueueSnackbar, t],
+  );
+
+  const publishStats = useCallback(() => {
+    const compacted = compactUploaders(uploadersRef.current, archivedStatsRef.current);
+    if (compacted !== null) {
+      uploadersRef.current = compacted;
+      setUploaders(compacted);
+    }
+
+    const stats = computeUploadStats(uploadersRef.current, archivedStatsRef.current, enumerationRef.current);
+    const speed = speedTrackerRef.current.sample(
+      Date.now(),
+      stats.networkBytes,
+      stats.phase === "transferring",
+      Math.max(0, stats.totalSize - stats.processedSize),
+    );
+
+    const summaryDismissed = summaryDismissedRef.current;
+    const key = [
+      stats.totalFiles,
+      stats.finishedFiles,
+      stats.failedFiles,
+      stats.canceledFiles,
+      stats.resumableFiles,
+      stats.activeFiles,
+      stats.queuedFiles,
+      stats.preparingFiles,
+      stats.transferringFiles,
+      stats.finalizingFiles,
+      stats.rapidUploadedFiles,
+      stats.rapidUploadedSize,
+      stats.networkBytes,
+      stats.archivedFiles,
+      stats.totalSize,
+      stats.processedSize,
+      stats.succeededSize,
+      stats.badgeCount,
+      stats.phase,
+      stats.batchSettled ? 1 : 0,
+      summaryDismissed ? 1 : 0,
+      speed.networkSpeed,
+      speed.etaSeconds ?? "",
+      enumerationRef.current.active ? 1 : 0,
+      enumerationRef.current.files,
+      enumerationRef.current.bytes,
+    ].join("|");
+
+    if (!prevSettledRef.current && stats.batchSettled) {
+      fireCompletionNotification(stats);
+    }
+    prevSettledRef.current = stats.batchSettled;
+
+    if (key === lastStatsKeyRef.current) {
+      return;
+    }
+    lastStatsKeyRef.current = key;
+    setStatsState(stats);
+    dispatch(
+      setUploadProgress({
+        progress: {
+          totalSize: stats.totalSize,
+          processedSize: stats.processedSize,
+          succeededSize: stats.succeededSize,
+          totalFiles: stats.totalFiles,
+          finishedFiles: stats.finishedFiles,
+          failedFiles: stats.failedFiles,
+          canceledFiles: stats.canceledFiles,
+          resumableFiles: stats.resumableFiles,
+          activeFiles: stats.activeFiles,
+          queuedFiles: stats.queuedFiles,
+          preparingFiles: stats.preparingFiles,
+          transferringFiles: stats.transferringFiles,
+          finalizingFiles: stats.finalizingFiles,
+          rapidUploadedFiles: stats.rapidUploadedFiles,
+          rapidUploadedSize: stats.rapidUploadedSize,
+          networkBytes: stats.networkBytes,
+          networkSpeed: speed.networkSpeed,
+          etaSeconds: speed.etaSeconds,
+          elapsedSeconds: speed.elapsedSeconds,
+          archivedFiles: stats.archivedFiles,
+          enumeratingFiles: enumerationRef.current.files,
+          enumeratingBytes: enumerationRef.current.bytes,
+          phase: stats.phase,
+          batchSettled: stats.batchSettled,
+          summaryDismissed,
+          percent: stats.percent,
+        },
+        count: stats.badgeCount,
+      }),
+    );
+  }, [dispatch, fireCompletionNotification]);
+
+  useEffect(() => {
+    publishStatsRef.current = publishStats;
+  }, [publishStats]);
+
   const taskAdded = useCallback(
     (original?: Base) => (tasks: Base[]) => {
       if (original !== undefined) {
@@ -69,23 +224,48 @@ const Uploader = () => {
         }
       }
 
-      tasks.forEach((t) => t.start());
+      if (tasks.length > 0) {
+        const prev = uploadersRef.current;
+        const wasSummaryDismissed = summaryDismissedRef.current;
+        const currentStats = computeUploadStats(prev, archivedStatsRef.current);
+        const startingFresh =
+          original === undefined &&
+          currentStats.activeFiles === 0 &&
+          (wasSummaryDismissed || (currentStats.failedFiles === 0 && currentStats.resumableFiles === 0));
 
-      dispatch(openUploadTaskList());
-      setUploaders((uploaders) => {
-        if (original !== undefined) {
-          uploaders = uploaders.filter((u) => u.key() !== original.key());
+        if (currentStats.activeFiles === 0) {
+          speedTrackerRef.current.reset();
+          batchIdRef.current += 1;
         }
+        if (startingFresh) {
+          archivedStatsRef.current = emptyArchivedStats();
+        }
+        summaryDismissedRef.current = false;
+        prevSettledRef.current = false;
 
-        return [...uploaders, ...tasks];
-      });
+        tasks.forEach((task) => task.start());
+
+        let baseList = prev;
+        if (original !== undefined) {
+          baseList = prev.filter((u) => u.key() !== original.key());
+        } else if (startingFresh) {
+          baseList = prev.filter((u) => u.status !== Status.finished && u.status !== Status.canceled);
+        }
+        const next = baseList.length === 0 ? tasks : baseList.concat(tasks);
+        // Update ref synchronously so onFileDroppedIn's finally -> publishStats sees new tasks immediately.
+        uploadersRef.current = next;
+        setUploaders(next);
+        dispatch(openUploadTaskList());
+      }
     },
-    [enqueueSnackbar, dispatch, setUploaders],
+    [enqueueSnackbar, dispatch, t],
   );
 
   const uploadManager = useMemo(() => {
     return new UploadManager({
-      logLevel: "INFO",
+      // Keep WARN/ERROR only: INFO logs every task object on 90k–300k uploads
+      // and leaks gigabytes into the browser console.
+      logLevel: "WARN",
       concurrentLimit: Number(SessionManager.getWithFallback(UserSettings.ConcurrentLimit)),
       overwrite: SessionManager.getWithFallback(UserSettings.UploadOverwrite),
       dropZone: document.querySelector("body"),
@@ -108,7 +288,12 @@ const Uploader = () => {
         return true;
       },
       onProactiveFileAdded: taskAdded(),
+      onEnumerationProgress: (state) => {
+        enumerationRef.current = state;
+        publishStatsRef.current();
+      },
       onPoolEmpty: () => {
+        publishStatsRef.current();
         setTimeout(() => {
           dispatch(refreshFileList(0));
           dispatch(updateUserCapacity(0));
@@ -179,34 +364,6 @@ const Uploader = () => {
     }
   }, [uploadRawFiles, uploadRawPromiseId, handleUploaderError, uploadManager]);
 
-  const lastStatsKeyRef = useRef<string>("");
-
-  const publishStats = useCallback(() => {
-    const stats = computeUploadStats(uploadersRef.current);
-    const key = `${stats.totalFiles}|${stats.finishedFiles}|${stats.failedFiles}|${stats.canceledFiles}|${stats.resumableFiles}|${stats.activeFiles}|${stats.totalSize}|${stats.processedSize}|${stats.succeededSize}|${stats.badgeCount}`;
-    if (key === lastStatsKeyRef.current) {
-      return;
-    }
-    lastStatsKeyRef.current = key;
-    dispatch(
-      setUploadProgress({
-        progress: {
-          totalSize: stats.totalSize,
-          processedSize: stats.processedSize,
-          succeededSize: stats.succeededSize,
-          totalFiles: stats.totalFiles,
-          finishedFiles: stats.finishedFiles,
-          failedFiles: stats.failedFiles,
-          canceledFiles: stats.canceledFiles,
-          resumableFiles: stats.resumableFiles,
-          activeFiles: stats.activeFiles,
-          percent: stats.percent,
-        },
-        count: stats.badgeCount,
-      }),
-    );
-  }, [dispatch]);
-
   useEffect(() => {
     uploadersRef.current = uploaders;
     publishStats();
@@ -215,13 +372,19 @@ const Uploader = () => {
   useEffect(() => {
     const unfinished = uploadManager.resumeTasks();
     if (unfinished.length > 0) {
-      setUploaders((uploaders) => [
-        ...uploaders,
-        ...unfinished.filter((u) => uploaders.find((v) => v.key() === u.key()) === undefined),
-      ]);
+      // Suppress completion notification for interrupted tasks restored on page load.
+      prevSettledRef.current = true;
+      notifiedBatchIdRef.current = batchIdRef.current;
+      const existingKeys = new Set(uploadersRef.current.map((v) => v.key()));
+      const merged = [
+        ...uploadersRef.current,
+        ...unfinished.filter((u) => !existingKeys.has(u.key())),
+      ];
+      uploadersRef.current = merged;
+      setUploaders(merged);
     }
 
-    const timer = setInterval(publishStats, 1000);
+    const timer = setInterval(() => publishStatsRef.current(), 1000);
     return () => {
       clearInterval(timer);
       if (uploadManager) {
@@ -243,22 +406,108 @@ const Uploader = () => {
   }, [selectFolderSignal]);
 
   const deleteTask = useCallback((filter: (b: Base) => boolean) => {
-    setUploaders((uploaders) => uploaders.filter(filter));
+    setUploaders((prev) => prev.filter(filter));
   }, []);
+
+  const handleCleanFinished = useCallback(() => {
+    const prev = uploadersRef.current;
+    const currentStats = computeUploadStats(prev, archivedStatsRef.current);
+    const retained: Base[] = [];
+
+    if (currentStats.activeFiles > 0) {
+      // While a batch is active, archive removed finished/canceled tasks so
+      // aggregate totals and progress remain exact (outside setState updater).
+      for (let i = 0; i < prev.length; i++) {
+        const u = prev[i];
+        if (u.status === Status.finished || u.status === Status.canceled) {
+          archiveTaskIntoStats(archivedStatsRef.current, u);
+        } else {
+          retained.push(u);
+        }
+      }
+    } else {
+      // Batch is already settled: clearing completed tasks resets archived
+      // counters too so the banner/summary disappears cleanly when nothing unresolved remains.
+      for (let i = 0; i < prev.length; i++) {
+        const u = prev[i];
+        if (u.status !== Status.finished && u.status !== Status.canceled) {
+          retained.push(u);
+        }
+      }
+      archivedStatsRef.current = emptyArchivedStats();
+      speedTrackerRef.current.reset();
+      if (retained.length === 0) {
+        summaryDismissedRef.current = false;
+        prevSettledRef.current = false;
+      }
+    }
+
+    uploadersRef.current = retained;
+    setUploaders(retained);
+    publishStatsRef.current();
+  }, []);
+
+  const handleDismissSummary = useCallback(() => {
+    summaryDismissedRef.current = true;
+    const currentStats = computeUploadStats(uploadersRef.current, archivedStatsRef.current);
+    if (currentStats.activeFiles === 0 && currentStats.failedFiles === 0 && currentStats.resumableFiles === 0) {
+      archivedStatsRef.current = emptyArchivedStats();
+      speedTrackerRef.current.reset();
+      prevSettledRef.current = false;
+      uploadersRef.current = [];
+      setUploaders([]);
+    }
+    publishStatsRef.current();
+  }, []);
+
+  const handleRetryFailed = useCallback(() => {
+    let retried = 0;
+    for (let i = 0; i < uploadersRef.current.length; i++) {
+      const task = uploadersRef.current[i];
+      if (task.status === Status.error) {
+        task.retry();
+        retried += 1;
+      }
+    }
+    if (retried > 0) {
+      summaryDismissedRef.current = false;
+      prevSettledRef.current = false;
+      speedTrackerRef.current.reset();
+      batchIdRef.current += 1;
+      publishStatsRef.current();
+    }
+  }, []);
+
+  const showBanner =
+    !taskListOpen &&
+    !!totalProgress &&
+    (totalProgress.phase === "enumerating" ||
+      (totalProgress.activeFiles ?? 0) > 0 ||
+      (!!totalProgress.batchSettled && !totalProgress.summaryDismissed));
 
   return (
     <>
       <PasteUploadDialog onFilePasted={addRawFiles} />
       <DropFileBackground open={dropBgOpen} />
+      <UploadProgressBanner
+        progress={totalProgress}
+        open={showBanner}
+        onOpenTaskList={() => dispatch(openUploadTaskList())}
+        onDismissSummary={handleDismissSummary}
+        onRetryFailed={handleRetryFailed}
+      />
       <TaskList
         progress={totalProgress}
+        stats={statsState}
         uploadManager={uploadManager}
         taskList={uploaders}
         open={!!taskListOpen}
         onCancel={deleteTask}
         selectFile={selectFile}
         onClose={() => dispatch(closeUploadTaskList())}
-        setUploaders={setUploaders}
+        onCleanFinished={handleCleanFinished}
+        onRetryFailed={handleRetryFailed}
+        onDismissSummary={handleDismissSummary}
       />
     </>
   );

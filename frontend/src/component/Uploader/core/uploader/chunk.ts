@@ -175,6 +175,9 @@ export default abstract class Chunk extends Base {
           index,
         }),
       );
+      this.resumedBaselineBytes = 0;
+    } else {
+      this.resumedBaselineBytes = Math.min(this.task.size, Math.max(0, utils.sumChunk(this.task.chunkProgress)));
     }
 
     this.notifyResumeProgress();
