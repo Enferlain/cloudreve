@@ -5,11 +5,13 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
+	enttask "github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
@@ -382,28 +384,34 @@ func init() {
 		},
 		task.StatusQueued: {
 			task.StatusProcessing: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
-				if err := persistTask(ctx, task, newStatus, q); err != nil {
-					return err
-				}
-				return nil
+				return persistTask(ctx, task, newStatus, q)
 			},
 			task.StatusQueued: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
 				return nil
 			},
 			task.StatusError: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.metric.IncFailureTask()
-				return persistTask(ctx, task, newStatus, q)
+				return nil
 			},
 			task.StatusCanceled: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				if q.registry != nil {
 					q.registry.Delete(task.ID())
 				}
-				return persistTask(ctx, task, newStatus, q)
+				return nil
 			},
 		},
 		task.StatusProcessing: {
 			task.StatusQueued: persistTask,
 			task.StatusCompleted: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.logger.Info("Execution completed in %s with %d retries, clean up...", task.Executed(), task.Retried())
 				q.metric.IncSuccessTask()
 
@@ -414,13 +422,12 @@ func init() {
 				if q.registry != nil {
 					q.registry.Delete(task.ID())
 				}
-
-				if err := persistTask(ctx, task, newStatus, q); err != nil {
-					return err
-				}
 				return nil
 			},
 			task.StatusError: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.logger.Error("Execution failed with error in %s with %d retries, clean up...", task.Executed(), task.Retried())
 				q.metric.IncFailureTask()
 
@@ -431,14 +438,12 @@ func init() {
 				if q.registry != nil {
 					q.registry.Delete(task.ID())
 				}
-
-				if err := persistTask(ctx, task, newStatus, q); err != nil {
-					return err
-				}
-
 				return nil
 			},
 			task.StatusCanceled: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.logger.Info("Execution canceled, clean up...", task.Executed(), task.Retried())
 				q.metric.IncFailureTask()
 
@@ -449,38 +454,43 @@ func init() {
 				if q.registry != nil {
 					q.registry.Delete(task.ID())
 				}
-
-				if err := persistTask(ctx, task, newStatus, q); err != nil {
-					return err
-				}
-
 				return nil
 			},
 			task.StatusProcessing: persistTask,
 			task.StatusSuspending: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
-				q.metric.IncSuspendingTask()
 				if err := persistTask(ctx, task, newStatus, q); err != nil {
 					return err
 				}
+				q.metric.IncSuspendingTask()
 				q.logger.Info("Task %d suspended, resume time: %d", task.ID(), task.ResumeTime())
 				return q.QueueTask(ctx, task)
 			},
 		},
 		task.StatusSuspending: {
 			task.StatusProcessing: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.metric.DecSuspendingTask()
-				return persistTask(ctx, task, newStatus, q)
+				return nil
 			},
 			task.StatusError: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
+				q.metric.DecSuspendingTask()
 				q.metric.IncFailureTask()
-				return persistTask(ctx, task, newStatus, q)
+				return nil
 			},
 			task.StatusCanceled: func(ctx context.Context, task Task, newStatus task.Status, q *queue) error {
+				if err := persistTask(ctx, task, newStatus, q); err != nil {
+					return err
+				}
 				q.metric.DecSuspendingTask()
 				if q.registry != nil {
 					q.registry.Delete(task.ID())
 				}
-				return persistTask(ctx, task, newStatus, q)
+				return nil
 			},
 		},
 		task.StatusError: {
@@ -541,17 +551,50 @@ func saveTaskToInventory(ctx context.Context, task Task, newStatus task.Status, 
 		err error
 	)
 
-	if !task.Persisted() {
-		res, err = q.taskClient.New(ctx, args)
-	} else {
-		res, err = q.taskClient.Update(ctx, task.Model(), args)
-	}
-	if err != nil {
-		return fmt.Errorf("failed to persist Task into DB: %w", err)
+	// Preserve completion/error/suspend persistence even when graceful shutdown
+	// cancels the worker's root context before or during the DB update after Do()
+	// has already returned.
+	persistCtx := ctx
+	if task.Persisted() && newStatus != enttask.StatusProcessing {
+		var cancel context.CancelFunc
+		persistCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
 	}
 
-	task.OnPersisted(res)
-	return nil
+	const (
+		maxAttempts = 4
+		baseDelay   = 20 * time.Millisecond
+		maxDelay    = 250 * time.Millisecond
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if !task.Persisted() {
+			res, err = q.taskClient.New(persistCtx, args)
+		} else {
+			res, err = q.taskClient.Update(persistCtx, task.Model(), args)
+		}
+		if err == nil {
+			task.OnPersisted(res)
+			return nil
+		}
+		if !inventory.IsTransientDBError(err) || attempt == maxAttempts-1 {
+			return fmt.Errorf("failed to persist Task into DB: %w", err)
+		}
+
+		delay := baseDelay << attempt
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+		jitter := time.Duration(rand.Int64N(int64(delay/2) + 1))
+		timer := time.NewTimer(delay + jitter)
+		select {
+		case <-persistCtx.Done():
+			timer.Stop()
+			return fmt.Errorf("failed to persist Task into DB: %w", err)
+		case <-timer.C:
+		}
+	}
+
+	return fmt.Errorf("failed to persist Task into DB: %w", err)
 }
 
 // clientIPFromContext extracts the client IP when ctx is an HTTP request

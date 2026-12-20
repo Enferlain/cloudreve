@@ -115,13 +115,13 @@ func (q *queue) Start() {
 					continue
 				}
 
+				if err := q.QueueTask(ctx, resumedTask); err != nil {
+					q.logger.Warning("Failed to resume task %d: %s", t.ID, err)
+					continue
+				}
 				if resumedTask.Status() == task.StatusSuspending {
 					q.metric.IncSuspendingTask()
 					q.metric.IncSubmittedTask()
-				}
-
-				if err := q.QueueTask(ctx, resumedTask); err != nil {
-					q.logger.Warning("Failed to resume task %d: %s", t.ID, err)
 				}
 				resumed++
 			}
@@ -191,10 +191,10 @@ func (q *queue) QueueTask(ctx context.Context, t Task) error {
 	}
 
 	if t.Status() != task.StatusSuspending {
-		q.metric.IncSubmittedTask()
 		if err := q.transitStatus(ctx, t, task.StatusQueued); err != nil {
 			return err
 		}
+		q.metric.IncSubmittedTask()
 	}
 
 	if err := q.scheduler.Queue(t); err != nil {
@@ -266,7 +266,16 @@ func (q *queue) work(t Task) {
 	err = q.transitStatus(ctx, t, task.StatusProcessing)
 	if err != nil {
 		l.Error("failed to transit task %d to processing: %s", t.ID(), err.Error())
-		panic(err)
+		if inventory.IsTransientDBError(err) && atomic.LoadInt32(&q.stopFlag) != 1 {
+			// Task has NOT started executing (Do() not called) and DB status
+			// remains unchanged (queued/suspending). Defer and re-queue in memory
+			// instead of panicking or running Cleanup().
+			t.OnSuspend(time.Now().Add(time.Second).Unix())
+			if qerr := q.scheduler.Queue(t); qerr != nil {
+				l.Error("failed to re-queue task %d after transient processing transition error: %s", t.ID(), qerr.Error())
+			}
+		}
+		return
 	}
 
 	for {
@@ -283,7 +292,12 @@ func (q *queue) work(t Task) {
 
 		// iteration completes
 		t.OnIterationComplete(time.Since(timeIterationStart))
-		_ = q.transitStatus(ctx, t, next)
+		if terr := q.transitStatus(ctx, t, next); terr != nil {
+			// Persist failed (even after transient retries). Stop here rather than
+			// looping blindly or re-executing potentially non-idempotent work.
+			l.Error("failed to persist terminal/next status %q for task %d: %s", next, t.ID(), terr.Error())
+			break
+		}
 		if next != task.StatusProcessing {
 			break
 		}
@@ -382,6 +396,7 @@ func (q *queue) transitStatus(ctx context.Context, task Task, to task.Status) (e
 	l := logging.FromContext(ctx)
 	if err != nil {
 		l.Error(err.Error())
+		return
 	}
 
 	l.Info("Task %d status changed from %q to %q.", task.ID(), old, to)

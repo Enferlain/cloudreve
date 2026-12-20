@@ -99,7 +99,7 @@ func (m *manager) ExtractAndSaveMediaMeta(ctx context.Context, uri *fs.URI, enti
 		return i.ID() == entityID
 	})
 	if !found {
-		return fmt.Errorf("failed to find version: %s (%w)", err, queue.CriticalErr)
+		return fmt.Errorf("failed to find version for entity %d: %w", entityID, queue.CriticalErr)
 	}
 
 	if versionIndex != 0 {
@@ -131,10 +131,10 @@ func (m *manager) ExtractAndSaveMediaMeta(ctx context.Context, uri *fs.URI, enti
 		m.l.Debug("Using local extractor to generate media meta.")
 		extractor := m.dep.MediaMetaExtractor(ctx)
 		source, err := m.GetEntitySource(ctx, targetVersion.ID())
-		defer source.Close()
 		if err != nil {
 			return fmt.Errorf("failed to get entity source: %w", err)
 		}
+		defer source.Close()
 
 		metas, err = extractor.Extract(ctx, file.Ext(), source, mediameta.WithLanguage(language))
 		if err != nil {
@@ -157,6 +157,9 @@ func (m *manager) ExtractAndSaveMediaMeta(ctx context.Context, uri *fs.URI, enti
 				Value: i.Value,
 			}
 		})...); err != nil {
+			if inventory.IsTransientDBError(err) {
+				return fmt.Errorf("failed to save media meta (transient): %w", err)
+			}
 			return fmt.Errorf("failed to save media meta: %s (%w)", err, queue.CriticalErr)
 		}
 	}

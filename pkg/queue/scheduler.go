@@ -1,11 +1,13 @@
 package queue
 
 import (
+	"container/heap"
 	"errors"
-	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 )
 
 var (
@@ -26,59 +28,65 @@ type (
 		// Shutdown stop all worker
 		Shutdown() error
 	}
+	scheduledTask struct {
+		task       Task
+		resumeTime int64
+		seq        uint64
+	}
 	fifoScheduler struct {
 		sync.Mutex
 		taskQueue taskHeap
 		capacity  int
-		count     int
-		exit      chan struct{}
+		nextSeq   uint64
 		logger    logging.Logger
-		stopOnce  sync.Once
 		stopFlag  int32
 	}
-	taskHeap []Task
+	taskHeap []scheduledTask
 )
 
-// Queue send Task to the buffer channel
+// Queue adds a Task to the min-heap ordered by (ResumeTime, submission seq).
 func (s *fifoScheduler) Queue(task Task) error {
 	if atomic.LoadInt32(&s.stopFlag) == 1 {
 		return ErrQueueShutdown
 	}
-	if s.capacity > 0 && s.count >= s.capacity {
+
+	s.Lock()
+	defer s.Unlock()
+	if s.capacity > 0 && len(s.taskQueue) >= s.capacity {
 		return ErrMaxCapacity
 	}
 
-	s.Lock()
-	s.taskQueue.Push(task)
-	s.count++
-	s.Unlock()
+	s.nextSeq++
+	heap.Push(&s.taskQueue, scheduledTask{
+		task:       task,
+		resumeTime: task.ResumeTime(),
+		seq:        s.nextSeq,
+	})
 
 	return nil
 }
 
-// Request a new Task from channel
+// Request pops the earliest-ready Task (smallest ResumeTime, FIFO tie-break).
+// Delayed tasks in the future never head-of-line block ready tasks.
 func (s *fifoScheduler) Request() (Task, error) {
 	if atomic.LoadInt32(&s.stopFlag) == 1 {
 		return nil, ErrQueueShutdown
 	}
 
-	if s.count == 0 {
-		return nil, ErrNoTaskInQueue
-	}
 	s.Lock()
-	if s.taskQueue[s.taskQueue.Len()-1].ResumeTime() > time.Now().Unix() {
-		s.Unlock()
+	defer s.Unlock()
+	if len(s.taskQueue) == 0 {
+		return nil, ErrNoTaskInQueue
+	}
+	if s.taskQueue[0].resumeTime > time.Now().Unix() {
 		return nil, ErrNoTaskInQueue
 	}
 
-	data := s.taskQueue.Pop()
-	s.count--
-	s.Unlock()
-
-	return data.(Task), nil
+	item := heap.Pop(&s.taskQueue).(scheduledTask)
+	return item.task, nil
 }
 
-// Shutdown the worker
+// Shutdown stops the scheduler.
 func (s *fifoScheduler) Shutdown() error {
 	if !atomic.CompareAndSwapInt32(&s.stopFlag, 0, 1) {
 		return ErrQueueShutdown
@@ -87,15 +95,13 @@ func (s *fifoScheduler) Shutdown() error {
 	return nil
 }
 
-// NewFifoScheduler for create new Scheduler instance
+// NewFifoScheduler creates a new min-heap scheduler ordered by ResumeTime then FIFO order.
 func NewFifoScheduler(queueSize int, logger logging.Logger) Scheduler {
-	w := &fifoScheduler{
-		taskQueue: make([]Task, 2),
+	return &fifoScheduler{
+		taskQueue: make(taskHeap, 0),
 		capacity:  queueSize,
 		logger:    logger,
 	}
-
-	return w
 }
 
 // Implement heap.Interface
@@ -104,7 +110,10 @@ func (h taskHeap) Len() int {
 }
 
 func (h taskHeap) Less(i, j int) bool {
-	return h[i].ResumeTime() < h[j].ResumeTime()
+	if h[i].resumeTime != h[j].resumeTime {
+		return h[i].resumeTime < h[j].resumeTime
+	}
+	return h[i].seq < h[j].seq
 }
 
 func (h taskHeap) Swap(i, j int) {
@@ -112,13 +121,13 @@ func (h taskHeap) Swap(i, j int) {
 }
 
 func (h *taskHeap) Push(x any) {
-	*h = append(*h, x.(Task))
+	*h = append(*h, x.(scheduledTask))
 }
 
 func (h *taskHeap) Pop() any {
 	old := *h
 	n := len(old)
 	x := old[n-1]
-	*h = old[0 : n-1]
+	*h = old[:n-1]
 	return x
 }

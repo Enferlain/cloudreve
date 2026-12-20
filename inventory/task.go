@@ -118,9 +118,7 @@ func (c *taskClient) New(ctx context.Context, task *TaskArgs) (*ent.Task, error)
 		stm.SetStatus(task.Status)
 	}
 
-	if task.CorrelationID.String() != uuid.Nil.String() {
-		stm.SetCorrelationID(task.CorrelationID)
-	}
+	stm.SetCorrelationID(task.CorrelationID)
 
 	if task.CreatorIP != "" {
 		stm.SetCreatorIP(task.CreatorIP)
@@ -169,20 +167,25 @@ func (c *taskClient) Update(ctx context.Context, task *ent.Task, args *TaskArgs)
 	stm := c.client.Task.UpdateOne(task).
 		SetPublicState(args.PublicState)
 
-	task.PublicState = args.PublicState
-
-	if task.PrivateState != "" {
-		stm.SetPrivateState(task.PrivateState)
-		task.PrivateState = args.PrivateState
+	if args.PrivateState != "" {
+		stm.SetPrivateState(args.PrivateState)
 	}
 
-	if task.Status != "" {
+	if args.Status != "" {
 		stm.SetStatus(args.Status)
-		task.Status = args.Status
 	}
 
 	if err := stm.Exec(ctx); err != nil {
-		return nil, fmt.Errorf("failed to create task: %w", err)
+		return nil, fmt.Errorf("failed to update task: %w", err)
+	}
+
+	// Mutate in-memory model only after the database update succeeds.
+	task.PublicState = args.PublicState
+	if args.PrivateState != "" {
+		task.PrivateState = args.PrivateState
+	}
+	if args.Status != "" {
+		task.Status = args.Status
 	}
 
 	return task, nil
