@@ -1011,8 +1011,14 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 		return stm
 	})
 
+	type copyEntityLink struct {
+		batch   predicate.Entity
+		ids     []int
+		newFile *ent.File
+	}
+
 	metadataStm := []*ent.MetadataCreate{}
-	entityStm := []*ent.EntityUpdate{}
+	entityLinks := []copyEntityLink{}
 	newDstMap := make(map[int][]*ent.File, len(files))
 	sizeDiff := int64(0)
 	for index, stm := range copyFileStm {
@@ -1041,19 +1047,28 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to get entities of file: %w", err)
 		}
+		seenEntityIDs := make(map[int]struct{}, len(fileEntities))
 		ids := lo.FilterMap(fileEntities, func(entity *ent.Entity, index int) (int, bool) {
 			// Skip entities that are still uploading
 			if entity.UploadSessionID != nil {
 				return 0, false
 			}
+			if _, dup := seenEntityIDs[entity.ID]; dup {
+				return 0, false
+			}
+			seenEntityIDs[entity.ID] = struct{}{}
 			sizeDiff += entity.Size
 			return entity.ID, true
 		})
 
-		entityBatch, _ := f.batchInConditionEntityID(math.MaxInt, 10, 1, ids)
-		entityStm = append(entityStm, lo.Map(entityBatch, func(batch predicate.Entity, index int) *ent.EntityUpdate {
-			return f.client.Entity.Update().Where(batch).AddReferenceCount(1).AddFile(newFile)
-		})...)
+		entityBatch, chunks := f.batchInConditionEntityID(math.MaxInt, 10, 1, ids)
+		for i, batch := range entityBatch {
+			entityLinks = append(entityLinks, copyEntityLink{
+				batch:   batch,
+				ids:     chunks[i],
+				newFile: newFile,
+			})
+		}
 
 		newAncestorChain := append(newDstMap[files[index].ID], newFile)
 		newAncestorChain[0], newAncestorChain[len(newAncestorChain)-1] = newAncestorChain[len(newAncestorChain)-1], newAncestorChain[0]
@@ -1069,9 +1084,23 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 	}
 
 	// 3. Copy entity relations
-	for _, stm := range entityStm {
-		if err := stm.Exec(ctx); err != nil {
+	for _, link := range entityLinks {
+		// Guard against racing with entity recycling: execute the conditional
+		// refcount increment as a standalone UPDATE (without AddFile) so Ent
+		// keeps `reference_count > 0` in the UPDATE WHERE clause on PostgreSQL.
+		n, err := f.client.Entity.Update().
+			Where(link.batch, entity.ReferenceCountGT(0)).
+			AddReferenceCount(1).
+			Save(ctx)
+		if err != nil {
 			return nil, nil, fmt.Errorf("failed to copy entity: %w", err)
+		}
+		if n != len(link.ids) {
+			return nil, nil, fmt.Errorf("copied entity link aborted for file %d: %d of %d entities are no longer referenced",
+				link.newFile.ID, len(link.ids)-n, len(link.ids))
+		}
+		if err := f.client.Entity.Update().Where(link.batch).AddFile(link.newFile).Exec(ctx); err != nil {
+			return nil, nil, fmt.Errorf("failed to attach copied entities to file %d: %w", link.newFile.ID, err)
 		}
 	}
 

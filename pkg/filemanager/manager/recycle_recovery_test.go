@@ -25,6 +25,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
+	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/gofrs/uuid"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -292,4 +293,85 @@ func TestUploadSentinelCheckTaskReplaySafety(t *testing.T) {
 	require.Equal(t, task.StatusCompleted, runSentinel(orphanEnt.ID, origSID.String(), "cloudreve://my/orphan.flac"))
 	_, err = os.Stat(orphanPath)
 	require.True(t, os.IsNotExist(err), "orphaned blob with missing placeholder File row should be cleaned up")
+}
+
+// TestRecycleEntityBatchRechecksBeforeDelete verifies that non-force recycling
+// re-reads entity state per chunk right before deleting blobs, protecting rows
+// whose reference_count became > 0 or whose policy changed after the initial query.
+func TestRecycleEntityBatchRechecksBeforeDelete(t *testing.T) {
+	ctx, dep, client, u, policy, storageDir := openRealRecycleTestDep(t)
+	fm := NewFileManager(dep, u).(*manager)
+
+	otherPolicy, err := client.StoragePolicy.Create().
+		SetName("other").SetType(string(types.PolicyTypeLocal)).
+		SetDirNameRule(storageDir).SetFileNameRule("{originname}").
+		SetSettings(&types.PolicySetting{}).Save(ctx)
+	require.NoError(t, err)
+
+	// 1. Entity was stale in snapshot, now re-referenced (reference_count=1) in DB.
+	rerefPath := filepath.Join(storageDir, "reref.flac")
+	require.NoError(t, os.WriteFile(rerefPath, []byte("reref"), 0o644))
+	rerefEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(rerefPath).SetSize(5).
+		SetReferenceCount(1).SetStoragePolicyID(policy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+	staleRerefCopy := *rerefEnt
+	staleRerefCopy.ReferenceCount = 0
+
+	// 2. Entity was stale in snapshot under policy, now relocated to otherPolicy in DB.
+	movedPath := filepath.Join(storageDir, "moved.flac")
+	require.NoError(t, os.WriteFile(movedPath, []byte("moved"), 0o644))
+	movedEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(movedPath).SetSize(5).
+		SetReferenceCount(0).SetStoragePolicyID(otherPolicy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+	staleMovedCopy := *movedEnt
+	staleMovedCopy.StoragePolicyEntities = policy.ID
+
+	// 3. Entity was stale in snapshot, already deleted from DB before chunk ran.
+	gonePath := filepath.Join(storageDir, "gone.flac")
+	require.NoError(t, os.WriteFile(gonePath, []byte("gone"), 0o644))
+	missingSnap := &ent.Entity{
+		ID:                    999999,
+		Source:                gonePath,
+		ReferenceCount:        0,
+		StoragePolicyEntities: policy.ID,
+	}
+
+	// 4. Genuinely stale entity in the same chunk must still be recycled.
+	stillStalePath := filepath.Join(storageDir, "still-stale.flac")
+	require.NoError(t, os.WriteFile(stillStalePath, []byte("stale"), 0o644))
+	stillStaleEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(stillStalePath).SetSize(5).
+		SetReferenceCount(0).SetStoragePolicyID(policy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+
+	ae := serializer.NewAggregateError()
+	require.NoError(t, fm.recycleEntityBatch(ctx, false, []fs.Entity{
+		fs.NewEntity(&staleRerefCopy),
+		fs.NewEntity(&staleMovedCopy),
+		fs.NewEntity(missingSnap),
+		fs.NewEntity(stillStaleEnt),
+	}, ae))
+	require.NoError(t, ae.Aggregate())
+
+	_, err = os.Stat(gonePath)
+	require.NoError(t, err, "entity already absent from DB should be skipped without calling driver Delete")
+
+	_, err = os.Stat(stillStalePath)
+	require.True(t, os.IsNotExist(err), "genuinely stale entity blob in mixed chunk must still be deleted")
+	_, err = client.Entity.Get(ctx, stillStaleEnt.ID)
+	require.True(t, ent.IsNotFound(err), "genuinely stale entity DB row in mixed chunk must still be removed")
+
+	_, err = os.Stat(rerefPath)
+	require.NoError(t, err, "re-referenced entity blob must not be deleted")
+	gotReref, err := client.Entity.Get(ctx, rerefEnt.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, gotReref.ReferenceCount)
+
+	_, err = os.Stat(movedPath)
+	require.NoError(t, err, "relocated entity blob must not be deleted under old policy")
+	gotMoved, err := client.Entity.Get(ctx, movedEnt.ID)
+	require.NoError(t, err)
+	require.Equal(t, otherPolicy.ID, gotMoved.StoragePolicyEntities)
 }

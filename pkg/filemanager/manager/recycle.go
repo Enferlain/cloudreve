@@ -280,12 +280,53 @@ func (m *manager) recycleEntityBatch(ctx context.Context, force bool, entities [
 	})
 
 	// Delete entity in each group in batch
-	for _, policyEntities := range entityGroup {
+	for policyID, policyEntities := range entityGroup {
 		entityChunk := lo.Chunk(policyEntities, 100)
 		m.l.Info("Recycling %d entities in %d batches", len(policyEntities), len(entityChunk))
 
 		for batch, chunk := range entityChunk {
 			m.l.Info("Start to recycle batch #%d, %d entities", batch, len(chunk))
+			if !force {
+				// Re-check entity state immediately before blob deletion. This narrows
+				// (but does not eliminate) the non-transactional window between the DB
+				// and the storage backend; atomic `WHERE reference_count > 0` guards on
+				// CreateFile/Copy prevent normal app writes from re-referencing a row
+				// once reference_count <= 0, and RemoveUnreferencedEntitiesByID re-checks
+				// before deleting the DB row.
+				chunkIDs := lo.Map(chunk, func(item fs.Entity, _ int) int { return item.ID() })
+				freshEntities, err := m.fs.StaleEntities(ctx, chunkIDs...)
+				if err != nil {
+					for _, entity := range chunk {
+						ae.Add(strconv.Itoa(entity.ID()), err)
+					}
+					continue
+				}
+				freshMap := make(map[int]fs.Entity, len(freshEntities))
+				for _, e := range freshEntities {
+					freshMap[e.ID()] = e
+				}
+				verified := make([]fs.Entity, 0, len(chunk))
+				for _, e := range chunk {
+					fe, ok := freshMap[e.ID()]
+					if !ok {
+						continue
+					}
+					if fe.ReferenceCount() > 0 {
+						m.l.Warning("Skipping recycle of entity %d because reference_count=%d > 0 on re-check", fe.ID(), fe.ReferenceCount())
+						continue
+					}
+					if fe.PolicyID() != policyID {
+						m.l.Warning("Skipping recycle of entity %d because policy changed (%d -> %d)", fe.ID(), policyID, fe.PolicyID())
+						continue
+					}
+					verified = append(verified, fe)
+				}
+				chunk = verified
+				if len(chunk) == 0 {
+					continue
+				}
+			}
+
 			mapSrcToId := make(map[string]int, len(chunk))
 			_, d, err := m.getEntityPolicyDriver(ctx, chunk[0], nil)
 			if err != nil && !force {
