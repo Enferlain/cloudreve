@@ -90,6 +90,33 @@ func TestConvertSQLiteValueStrictness(t *testing.T) {
 	require.Equal(t, `"public"."files_id_seq"`, quoteRegclass(`"public"."files_id_seq"`))
 }
 
+func TestNormalizeValueForChecksumCrossDB(t *testing.T) {
+	// JSON key order and whitespace normalized (matches PG jsonb vs SQLite text).
+	a, nA, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{ "b": 2, "a": 1 }`)
+	require.NoError(t, err)
+	require.False(t, nA)
+	b, nB, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{"a":1,"b":2}`)
+	require.NoError(t, err)
+	require.False(t, nB)
+	require.Equal(t, a, b)
+
+	// Timezone offset & sub-microsecond nanoseconds rounded to UTC microseconds (matches PG timestamptz).
+	t1, _, err := normalizeValueForChecksum("users", &schema.Column{Name: "created_at", Type: field.TypeTime}, "2026-12-20 10:30:00.123456789+01:00")
+	require.NoError(t, err)
+	t2, _, err := normalizeValueForChecksum("users", &schema.Column{Name: "created_at", Type: field.TypeTime}, time.Date(2026, 12, 20, 9, 30, 0, 123457000, time.UTC))
+	require.NoError(t, err)
+	require.Equal(t, t1, t2)
+
+	// NULL distinct from empty string and JSON "null".
+	_, isNull, err := normalizeValueForChecksum("settings", &schema.Column{Name: "value", Type: field.TypeString}, nil)
+	require.NoError(t, err)
+	require.True(t, isNull)
+	empty, isNull, err := normalizeValueForChecksum("settings", &schema.Column{Name: "value", Type: field.TypeString}, "")
+	require.NoError(t, err)
+	require.False(t, isNull)
+	require.Empty(t, empty)
+}
+
 func TestSQLiteReadOnlyDSNEscapesSpecialCharacters(t *testing.T) {
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "nas#1 100%")
@@ -292,6 +319,18 @@ func TestPostgres18MigrationEndToEnd(t *testing.T) {
 	t.Logf("real migration (%d tasks, %d events, %d files) committed in %v (users.storage=%d, entities.size=%d, files.size=%d)",
 		numTasks, numEvents, numFiles, time.Since(start),
 		rep.TargetUserStorage, rep.TargetEntityBytes, rep.TargetFileBytes)
+
+	// Verify normalized SHA-256 checksums were computed and matched for all core tables.
+	checked := 0
+	for _, tr := range rep.Tables {
+		if checksumTables[tr.Table] {
+			checked++
+			require.NotEmpty(t, tr.SourceChecksum, "missing source checksum for %s", tr.Table)
+			require.Equal(t, tr.SourceChecksum, tr.TargetChecksum, "checksum mismatch for %s", tr.Table)
+			t.Logf("checksum OK: %s (%d rows) sha256=%s", tr.Table, tr.TargetRows, tr.TargetChecksum)
+		}
+	}
+	require.Equal(t, len(checksumTables), checked)
 
 	// 3. Re-running against non-empty target must refuse cleanly.
 	_, err = Run(ctx, Options{SQLitePath: sqPath, PostgresURL: pgURL})

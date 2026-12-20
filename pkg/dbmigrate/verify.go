@@ -1,14 +1,33 @@
 package dbmigrate
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"entgo.io/ent/dialect/sql/schema"
+	"entgo.io/ent/schema/field"
 	"github.com/lib/pq"
 )
+
+// checksumTables lists core application tables that undergo normalized
+// row-by-row SHA-256 content verification between SQLite and PostgreSQL.
+var checksumTables = map[string]bool{
+	"users":            true,
+	"settings":         true,
+	"storage_policies": true,
+	"files":            true,
+	"entities":         true,
+	"file_entities":    true,
+}
 
 // TableReport captures per-table migration counts and verification metrics.
 type TableReport struct {
@@ -22,7 +41,9 @@ type TableReport struct {
 	TargetSeqCalled bool
 	SourceActive    int64 // rows with deleted_at IS NULL (when column exists)
 	TargetActive    int64
-	TwoPassParents  int64 // non-null self-reference parent updates performed
+	TwoPassParents  int64  // non-null self-reference parent updates performed
+	SourceChecksum  string // normalized SHA-256 hex digest (for core tables)
+	TargetChecksum  string
 }
 
 // Report summarizes an entire migration run.
@@ -56,6 +77,10 @@ func tableHasIncrementID(tbl *schema.Table) bool {
 		}
 	}
 	return false
+}
+
+type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func verifyMigratedData(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tables []*schema.Table, sqliteSeq map[string]int64, reports map[string]*TableReport) error {
@@ -112,9 +137,139 @@ func verifyMigratedData(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, tables []
 				return fmt.Errorf("active (non-soft-deleted) row count mismatch on %s: source=%d target=%d", tbl.Name, rep.SourceActive, rep.TargetActive)
 			}
 		}
+
+		if checksumTables[tbl.Name] {
+			srcSum, err := computeTableChecksum(ctx, sq, tbl)
+			if err != nil {
+				return fmt.Errorf("checksum source %s: %w", tbl.Name, err)
+			}
+			dstSum, err := computeTableChecksum(ctx, pgTx, tbl)
+			if err != nil {
+				return fmt.Errorf("checksum target %s: %w", tbl.Name, err)
+			}
+			rep.SourceChecksum = srcSum
+			rep.TargetChecksum = dstSum
+			if srcSum != dstSum {
+				return fmt.Errorf("content checksum mismatch on %s: source=%s target=%s", tbl.Name, srcSum, dstSum)
+			}
+		}
 	}
 
 	return nil
+}
+
+func computeTableChecksum(ctx context.Context, q rowQueryer, tbl *schema.Table) (string, error) {
+	colNames := make([]string, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		colNames[i] = pq.QuoteIdentifier(c.Name)
+	}
+	orderCols := make([]string, len(tbl.PrimaryKey))
+	for i, pk := range tbl.PrimaryKey {
+		orderCols[i] = pq.QuoteIdentifier(pk.Name) + " ASC"
+	}
+	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(colNames, ", "), pq.QuoteIdentifier(tbl.Name))
+	if len(orderCols) > 0 {
+		query += " ORDER BY " + strings.Join(orderCols, ", ")
+	}
+
+	rows, err := q.QueryContext(ctx, query)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+
+	h := sha256.New()
+	rawVals := make([]any, len(tbl.Columns))
+	scanDest := make([]any, len(tbl.Columns))
+	for i := range rawVals {
+		scanDest[i] = &rawVals[i]
+	}
+
+	var lenBuf [8]byte
+	for rows.Next() {
+		if err := rows.Scan(scanDest...); err != nil {
+			return "", err
+		}
+		for i, col := range tbl.Columns {
+			norm, isNull, err := normalizeValueForChecksum(tbl.Name, col, rawVals[i])
+			if err != nil {
+				return "", fmt.Errorf("normalize %s.%s: %w", tbl.Name, col.Name, err)
+			}
+			if isNull {
+				h.Write([]byte{0})
+				continue
+			}
+			h.Write([]byte{1})
+			binary.BigEndian.PutUint64(lenBuf[:], uint64(len(norm)))
+			h.Write(lenBuf[:])
+			h.Write(norm)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// normalizeValueForChecksum converts a value from either SQLite or PostgreSQL
+// into a deterministic canonical byte representation accounting for legitimate
+// cross-database representation differences (UTC microsecond timestamps, jsonb
+// key ordering/whitespace, bytea hex, bool, lowercase UUID).
+func normalizeValueForChecksum(table string, col *schema.Column, raw any) ([]byte, bool, error) {
+	if raw == nil {
+		return nil, true, nil
+	}
+	val, err := convertSQLiteValue(table, col, raw)
+	if err != nil {
+		return nil, false, err
+	}
+	if val == nil {
+		return nil, true, nil
+	}
+
+	switch col.Type {
+	case field.TypeBool:
+		if val.(bool) {
+			return []byte("true"), false, nil
+		}
+		return []byte("false"), false, nil
+	case field.TypeInt, field.TypeInt64:
+		return []byte(strconv.FormatInt(val.(int64), 10)), false, nil
+	case field.TypeTime:
+		// PostgreSQL timestamptz stores microsecond precision and rounds half-up.
+		t := val.(time.Time).UTC().Round(time.Microsecond)
+		return []byte(t.Format("2006-01-02T15:04:05.000000Z")), false, nil
+	case field.TypeBytes:
+		return []byte(hex.EncodeToString(val.([]byte))), false, nil
+	case field.TypeJSON:
+		canon, err := canonicalizeJSON(val.(string))
+		if err != nil {
+			return nil, false, err
+		}
+		return canon, false, nil
+	case field.TypeUUID:
+		return []byte(strings.ToLower(val.(string))), false, nil
+	case field.TypeString, field.TypeEnum:
+		return []byte(val.(string)), false, nil
+	default:
+		return nil, false, fmt.Errorf("unsupported checksum type %s", col.Type)
+	}
+}
+
+func canonicalizeJSON(s string) ([]byte, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(parsed); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func verifyTotals(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, rep *Report) error {

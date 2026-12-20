@@ -109,16 +109,22 @@ CREATE DATABASE cloudreve OWNER cloudreve ENCODING 'UTF8' TEMPLATE template0;
 
 Stop the Cloudreve service so no active `-wal` file remains (or take a consistent offline copy with `sqlite3 cloudreve.db ".backup /tmp/cloudreve-offline.db"`).
 
-### Step 3: Dry-Run (Full Copy + Verification, Rolled Back)
+### Step 3: Dry-Run on a Disposable Rehearsal Database
+
+> **Warning (non-transactional side effects):** In PostgreSQL, `cloudreve migrate-pg --dry-run` rolls back all copied rows, **but**:
+> 1. `entClient.Schema.Create` runs **outside** the migration transaction, so empty tables, indexes, and sequences are created and remain on the target database.
+> 2. PostgreSQL `setval()` sequence advances are **non-transactional**, so sequence high-water marks persist even after the row transaction rolls back.
+>
+> Always run `--dry-run` against a **disposable rehearsal database**, then execute the real migration against a freshly created empty production database.
 
 ```bash
 cloudreve migrate-pg \
   --sqlite /var/lib/cloudreve/cloudreve.db \
-  --postgres-url "postgres://cloudreve:<strong-secret>@127.0.0.1:5432/cloudreve?sslmode=disable" \
+  --postgres-url "postgres://cloudreve:<strong-secret>@127.0.0.1:5432/cloudreve_rehearsal?sslmode=disable" \
   --dry-run
 ```
 
-This creates the Ent schema (if missing), verifies source/target schema compatibility, refuses non-empty targets, copies all 31 tables in FK topological order with **normal constraint enforcement** (two-pass load for self-referencing `files.file_children`), preserves all exact IDs and soft-deleted rows, resets all 28 sequences to `max(sqlite_sequence, MAX(id))`, verifies row counts / `MAX(id)` / active counts / sequence states / storage byte totals, and rolls back cleanly.
+This creates the Ent schema (if missing), verifies source/target schema compatibility, refuses non-empty targets, copies all 31 tables in FK topological order with **normal constraint enforcement** (two-pass load for self-referencing `files.file_children`), preserves all exact IDs and soft-deleted rows, resets all 28 sequences to `max(sqlite_sequence, MAX(id))`, verifies row counts / `MAX(id)` / active counts / sequence states / storage byte totals / normalized SHA-256 content checksums (`users`, `settings`, `storage_policies`, `files`, `entities`, `file_entities`), and rolls back row writes.
 
 ### Step 4: Execute Real Migration
 
