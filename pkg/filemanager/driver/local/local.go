@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
@@ -24,7 +25,16 @@ import (
 
 const (
 	Perm = 0744
+	// copyBufferSize reduces write() syscall count 32x vs io.Copy's 32 KiB default.
+	copyBufferSize = 1 << 20
 )
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, copyBufferSize)
+		return &buf
+	},
+}
 
 var (
 	capabilities = &driver.Capabilities{
@@ -262,7 +272,9 @@ func (handler *Driver) Put(ctx context.Context, file *fs.UploadRequest) error {
 	}
 
 	// 写入文件内容
-	_, err = io.Copy(out, file)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	_, err = io.CopyBuffer(out, file, *bufPtr)
 	return err
 }
 

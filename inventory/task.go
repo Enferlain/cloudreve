@@ -9,6 +9,7 @@ import (
 
 	"entgo.io/ent/dialect/sql"
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/schema"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
@@ -133,7 +134,7 @@ func (c *taskClient) New(ctx context.Context, task *TaskArgs) (*ent.Task, error)
 }
 
 func (c *taskClient) DeleteByIDs(ctx context.Context, ids ...int) error {
-	_, err := c.client.Task.Delete().Where(task.IDIn(ids...)).Exec(ctx)
+	_, err := c.client.Task.Delete().Where(task.IDIn(ids...)).Exec(schema.SkipSoftDelete(ctx))
 	return err
 }
 
@@ -147,20 +148,34 @@ func (c *taskClient) HideByIDs(ctx context.Context, ownerID int, ids ...int) err
 }
 
 func (c *taskClient) DeleteBy(ctx context.Context, args *DeleteTaskArgs) error {
-	query := c.client.Task.
-		Delete().
-		Where(task.CreatedAtLTE(args.NotAfter))
+	hardDeleteCtx := schema.SkipSoftDelete(ctx)
+	for {
+		query := c.client.Task.Query().
+			Where(task.CreatedAtLTE(args.NotAfter)).
+			Order(ent.Asc(task.FieldID)).
+			Limit(deleteBatchLimit)
 
-	if len(args.Status) > 0 {
-		query.Where(task.StatusIn(args.Status...))
+		if len(args.Status) > 0 {
+			query.Where(task.StatusIn(args.Status...))
+		}
+		if len(args.Types) > 0 {
+			query.Where(task.TypeIn(args.Types...))
+		}
+
+		ids, err := query.IDs(hardDeleteCtx)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if _, err := c.client.Task.Delete().Where(task.IDIn(ids...)).Exec(hardDeleteCtx); err != nil {
+			return err
+		}
+		if len(ids) < deleteBatchLimit {
+			return nil
+		}
 	}
-
-	if len(args.Types) > 0 {
-		query.Where(task.TypeIn(args.Types...))
-	}
-
-	_, err := query.Exec(ctx)
-	return err
 }
 
 func (c *taskClient) Update(ctx context.Context, task *ent.Task, args *TaskArgs) (*ent.Task, error) {

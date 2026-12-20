@@ -205,6 +205,7 @@ var (
 	CronTypeOauthCredRefresh = CronType("oauth_cred_refresh")
 	CronTypeGrantExpire      = CronType("grant_expire")
 	CronTypeAuditCleanup     = CronType("audit_cleanup")
+	CronTypeTaskCleanup      = CronType("task_cleanup")
 )
 
 type Theme struct {

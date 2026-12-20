@@ -328,6 +328,10 @@ type (
 		// AuditLogRetentionDays returns the audit retention window in days;
 		// 0 keeps events forever.
 		AuditLogRetentionDays(ctx context.Context) int
+		// TaskRetentionDays returns the retention window in days for completed
+		// and canceled tasks; 0 disables automatic task cleanup. Error,
+		// processing, queued, and suspending tasks are never auto-deleted.
+		TaskRetentionDays(ctx context.Context) int
 		// Announcement returns the site-wide markdown announcement shown to
 		// logged-in users. "" disables the announcement modal.
 		Announcement(ctx context.Context) string
@@ -824,6 +828,10 @@ func (s *settingProvider) AuditLogEnabled(ctx context.Context, eventType int) bo
 
 func (s *settingProvider) AuditLogRetentionDays(ctx context.Context) int {
 	return s.getInt(ctx, "audit_log_retention_days", 0)
+}
+
+func (s *settingProvider) TaskRetentionDays(ctx context.Context) int {
+	return s.getInt(ctx, "task_retention_days", 0)
 }
 
 func (s *settingProvider) Announcement(ctx context.Context) string {

@@ -73,6 +73,28 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
   - Provides `nixosModules.default` (`services.cloudreve-hardened`) with systemd sandboxing, `tmpfiles.rules`, and SSD/HDD path separation (`stateDir`, `cacheDir`, `storageDirs`, `configFile`).
 - `docs/nixos-deployment.md`: Deployment, hardened `conf.ini`, initial Admin Authelia onboarding, private-CA TLS, idle-disk notes, and coordinated snapshot backup procedure.
 
+### 8. Database Reliability, Queue Safety, PG18 Migration & Retention
+- **Atomic storage accounting & typed DB errors:**
+  - `inventory/dberr.go`: Typed error classification (`*sqlite.Error`, `*pq.Error`, `*mysql.MySQLError`) with jittered `runWithRetry` restricted strictly to auto-commit writes (never ambiguous commits or in-tx retries).
+  - `inventory/common.go`, `inventory/tx.go`, `inventory/user.go`, `inventory/file.go`, `pkg/filemanager/fs/dbfs/{manage,upload}.go`: Skip zero diffs (`RemoveStaleEntities` omits zero entries), sort multi-user updates by ascending `uid`, apply non-zero storage diffs **inside** the transaction before `Commit` (rolling back atomically and suppressing `AfterCommit` on failure), and wrap `deleteEntity` callers in `WithTx`/`CommitWithStorageDiff`.
+  - Tests: `inventory/storage_accounting_test.go`, `inventory/sqlite_reliability_test.go`.
+- **Queue state persistence & scheduler fixes:**
+  - `inventory/task.go`: Mutate in-memory `ent.Task` only after `Exec` succeeds; apply `args.PrivateState`/`args.Status`; store `uuid.Nil` instead of SQL `NULL` for `correlation_id`; fix update error message.
+  - `pkg/queue/{queue,task,scheduler}.go`: Persist transitions before mutating metrics/registry/`Cleanup()`; retry idempotent persistence on typed transient errors; preserve terminal/suspend persistence across graceful shutdown (`context.WithoutCancel` + 10s timeout); stop panicking on transient `queued -> processing` errors; replace LIFO slice with `container/heap` min-heap ordered by `(ResumeTime, seq)`.
+  - `pkg/filemanager/manager/mediameta.go`: Do not wrap transient `PatchMetadata` DB errors in `queue.CriticalErr`; fix `defer source.Close()` order and nil `err` formatting.
+  - Tests: `pkg/queue/reliability_test.go`.
+- **SQLite transaction strategy:**
+  - `inventory/client.go`: Default to `_txlock=immediate` (`BEGIN IMMEDIATE` for non-read-only transactions), move `PRAGMA busy_timeout = 10000` before `PRAGMA journal_mode = WAL`, and tune `wal_autocheckpoint = 4000` and `cache_size = -16384`.
+  - Tests/benchmark: `inventory/sqlite_pool_test.go` (`BenchmarkSQLiteContention`).
+- **Offline SQLite-to-PostgreSQL migrator:**
+  - `pkg/dbmigrate/`, `cmd/migrate_pg.go`: Schema-aware `cloudreve migrate-pg` supporting dedicated non-superuser roles with normal FK/unique enforcement (two-pass self-ref load for `files.file_children`), raw SQL copy preserving exact IDs and soft-deleted rows, strict type conversions, `sqlite_sequence` high-water mark preservation, full pre-commit verification, and `--dry-run`. Validated against PostgreSQL 18.7 with 200k tasks / 250k activity events / 5k files.
+- **Retention & I/O efficiency:**
+  - `inventory/activity.go`, `inventory/task.go`: Batched hard-deletes (`1,000` rows per batch with `schema.SkipSoftDelete(ctx)`) in `DeleteBefore`, `DeleteBy`, and `DeleteByIDs`.
+  - `pkg/setting/{types,provider}.go`, `service/admin/event_cron.go`: Opt-in `cron_task_cleanup` / `task_retention_days` (default `0` = disabled) removing only `completed` and `canceled` tasks.
+  - `pkg/filemanager/driver/local/local.go`: Pooled 1 MiB `io.CopyBuffer` in `Put`.
+  - Docs: `docs/database-recovery-and-pg-migration.md`.
+  - Tests: `inventory/retention_test.go`.
+
 ## Rebase Notes
 
 When updating from `upstream/master`:

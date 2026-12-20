@@ -110,8 +110,32 @@ func (c *activityClient) List(ctx context.Context, args *ListActivityArgs) ([]*e
 	return events, total, err
 }
 
+const deleteBatchLimit = 1000
+
 func (c *activityClient) DeleteBefore(ctx context.Context, before time.Time) (int, error) {
-	return c.client.ActivityEvent.Delete().
-		Where(activityevent.CreatedAtLT(before)).
-		Exec(schema.SkipSoftDelete(ctx))
+	hardDeleteCtx := schema.SkipSoftDelete(ctx)
+	total := 0
+	for {
+		ids, err := c.client.ActivityEvent.Query().
+			Where(activityevent.CreatedAtLT(before)).
+			Order(ent.Asc(activityevent.FieldID)).
+			Limit(deleteBatchLimit).
+			IDs(hardDeleteCtx)
+		if err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			return total, nil
+		}
+		n, err := c.client.ActivityEvent.Delete().
+			Where(activityevent.IDIn(ids...)).
+			Exec(hardDeleteCtx)
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if len(ids) < deleteBatchLimit {
+			return total, nil
+		}
+	}
 }
