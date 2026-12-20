@@ -160,7 +160,23 @@ type DBTask struct {
 	DirectOwner *ent.User
 	Task        *ent.Task
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	transMu sync.Mutex // serializes state transitions (e.g. CancelTask vs work)
+}
+
+func (t *DBTask) lockTransition() func() {
+	t.transMu.Lock()
+	return t.transMu.Unlock
+}
+
+func (t *DBTask) snapshotModel() *ent.Task {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Task == nil {
+		return nil
+	}
+	cp := *t.Task
+	return &cp
 }
 
 func (t *DBTask) ID() int {
@@ -528,6 +544,11 @@ func saveTaskToInventory(ctx context.Context, task Task, newStatus task.Status, 
 		return err.Error()
 	})
 
+	ownerID := 0
+	if owner := task.Owner(); owner != nil {
+		ownerID = owner.ID
+	}
+
 	args := &inventory.TaskArgs{
 		Status: newStatus,
 		Type:   task.Type(),
@@ -539,7 +560,7 @@ func saveTaskToInventory(ctx context.Context, task Task, newStatus task.Status, 
 			ResumeTime:       task.ResumeTime(),
 		},
 		PrivateState:  task.State(),
-		OwnerID:       task.Owner().ID,
+		OwnerID:       ownerID,
 		CorrelationID: logging.CorrelationID(ctx),
 		// The first persistence happens on the request's context when the task
 		// is submitted from an HTTP handler; gin.Context satisfies ClientIP.
@@ -570,7 +591,9 @@ func saveTaskToInventory(ctx context.Context, task Task, newStatus task.Status, 
 		if !task.Persisted() {
 			res, err = q.taskClient.New(persistCtx, args)
 		} else {
-			res, err = q.taskClient.Update(persistCtx, task.Model(), args)
+			// Pass a shallow copy so taskClient.Update never mutates fields
+			// concurrently read under DBTask.mu; OnPersisted swaps under mu.
+			res, err = q.taskClient.Update(persistCtx, snapshotTaskModel(task), args)
 		}
 		if err == nil {
 			task.OnPersisted(res)
@@ -595,6 +618,26 @@ func saveTaskToInventory(ctx context.Context, task Task, newStatus task.Status, 
 	}
 
 	return fmt.Errorf("failed to persist Task into DB: %w", err)
+}
+
+func lockTaskTransition(t Task) func() {
+	type transitionLocker interface {
+		lockTransition() func()
+	}
+	if l, ok := t.(transitionLocker); ok {
+		return l.lockTransition()
+	}
+	return func() {}
+}
+
+func snapshotTaskModel(t Task) *ent.Task {
+	type modelSnapshotter interface {
+		snapshotModel() *ent.Task
+	}
+	if s, ok := t.(modelSnapshotter); ok {
+		return s.snapshotModel()
+	}
+	return t.Model()
 }
 
 // clientIPFromContext extracts the client IP when ctx is an HTTP request

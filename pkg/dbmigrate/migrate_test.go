@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -87,6 +88,29 @@ func TestConvertSQLiteValueStrictness(t *testing.T) {
 	// quoteRegclass
 	require.Equal(t, `"public"."files_id_seq"`, quoteRegclass("public.files_id_seq"))
 	require.Equal(t, `"public"."files_id_seq"`, quoteRegclass(`"public"."files_id_seq"`))
+}
+
+func TestSQLiteReadOnlyDSNEscapesSpecialCharacters(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "nas#1 100%")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	dbPath := filepath.Join(dir, "cloudreve?backup.db")
+
+	rwURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath)}).String()
+	rw, err := sql.Open("sqlite", rwURI)
+	require.NoError(t, err)
+	_, err = rw.ExecContext(ctx, "CREATE TABLE probe (id INTEGER PRIMARY KEY); INSERT INTO probe (id) VALUES (42);")
+	require.NoError(t, err)
+	require.NoError(t, rw.Close())
+
+	dsn, err := sqliteReadOnlyDSN(dbPath)
+	require.NoError(t, err)
+	ro, err := sql.Open("sqlite", dsn)
+	require.NoError(t, err)
+	defer ro.Close()
+	var id int
+	require.NoError(t, ro.QueryRowContext(ctx, "SELECT id FROM probe").Scan(&id))
+	require.Equal(t, 42, id)
 }
 
 func buildSyntheticSQLiteDB(t *testing.T, numTasks, numEvents, numFiles int) (string, int64) {

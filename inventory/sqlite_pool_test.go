@@ -76,6 +76,32 @@ func TestEnsureSQLiteTxLock(t *testing.T) {
 	require.Equal(t, "app.db?_txlock=deferred", ensureSQLiteTxLock("app.db?_txlock=deferred"))
 	require.Equal(t, "file:mem?mode=memory&cache=shared&_txlock=immediate", ensureSQLiteTxLock("file:mem?mode=memory&cache=shared"))
 	require.Equal(t, "app.db?_txlock=immediate", ensureSQLiteTxLock("app.db?"))
+	// URI fragment must stay after query params.
+	require.Equal(t, "file:app.db?_fk=1&_txlock=immediate#frag", ensureSQLiteTxLock("file:app.db?_fk=1#frag"))
+	require.Equal(t, "file:app.db?_txlock=immediate#frag", ensureSQLiteTxLock("file:app.db#frag"))
+	// mode=ro must stay untouched (no _txlock=immediate, no write pragmas).
+	dsn, ro := prepareSQLiteDSN("file:app.db?mode=ro")
+	require.True(t, ro)
+	require.Equal(t, "file:app.db?mode=ro", dsn)
+	// URL-encoded _txlock key should be recognized.
+	dsn, ro = prepareSQLiteDSN("file:app.db?%5Ftxlock=deferred")
+	require.False(t, ro)
+	require.Equal(t, "file:app.db?%5Ftxlock=deferred", dsn)
+
+	// Opening a real DB with mode=ro should succeed without SQLITE_READONLY pragma errors.
+	dbPath := filepath.Join(t.TempDir(), "ro.db")
+	rw, err := rawsql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	_, err = rw.Exec("CREATE TABLE x (id INTEGER PRIMARY KEY)")
+	require.NoError(t, err)
+	require.NoError(t, rw.Close())
+
+	roDB, err := rawsql.Open("sqlite3", "file:"+dbPath+"?mode=ro")
+	require.NoError(t, err)
+	defer roDB.Close()
+	var n int
+	require.NoError(t, roDB.QueryRow("SELECT COUNT(*) FROM x").Scan(&n))
+	require.Equal(t, 0, n)
 }
 
 func BenchmarkSQLiteContention(b *testing.B) {

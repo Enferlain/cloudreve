@@ -5,6 +5,7 @@ import (
 	rawsql "database/sql"
 	"database/sql/driver"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -236,48 +237,91 @@ const (
 )
 
 // ensureSQLiteTxLock appends _txlock=immediate to a SQLite DSN when the caller
-// has not specified _txlock explicitly. Under modernc.org/sqlite, non-read-only
-// BeginTx calls then execute BEGIN IMMEDIATE, honoring busy_timeout instead of
-// failing immediately with SQLITE_BUSY_SNAPSHOT (517) on read-to-write upgrades.
-// Read-only transactions and plain SELECT queries remain concurrent under WAL.
+// has not specified _txlock explicitly and the connection is not read-only
+// (mode=ro). Any URI #fragment is preserved after the query string.
+//
+// Under modernc.org/sqlite, non-read-only BeginTx calls then execute
+// BEGIN IMMEDIATE, honoring busy_timeout instead of failing immediately with
+// SQLITE_BUSY_SNAPSHOT (517) on read-to-write upgrades. Read-only transactions
+// and plain SELECT queries remain concurrent under WAL.
 func ensureSQLiteTxLock(name string) string {
+	dsn, _ := prepareSQLiteDSN(name)
+	return dsn
+}
+
+func prepareSQLiteDSN(name string) (dsn string, readOnly bool) {
 	if name == ":memory:" {
-		return name
+		return name, false
 	}
-	idx := strings.IndexByte(name, '?')
-	if idx < 0 {
-		return name + "?_txlock=immediate"
+
+	base, frag := name, ""
+	if fidx := strings.IndexByte(name, '#'); fidx >= 0 {
+		base = name[:fidx]
+		frag = name[fidx:]
 	}
-	for _, p := range strings.Split(name[idx+1:], "&") {
-		if strings.HasPrefix(strings.ToLower(p), "_txlock=") {
-			return name
+
+	pathPart, rawQuery := base, ""
+	hasQuery := false
+	if qidx := strings.IndexByte(base, '?'); qidx >= 0 {
+		hasQuery = true
+		pathPart = base[:qidx]
+		rawQuery = base[qidx+1:]
+	}
+
+	hasTxLock := false
+	if values, err := url.ParseQuery(rawQuery); err == nil {
+		for k, vs := range values {
+			lk := strings.ToLower(k)
+			if lk == "_txlock" {
+				hasTxLock = true
+			}
+			if lk == "mode" {
+				for _, v := range vs {
+					if strings.EqualFold(v, "ro") {
+						readOnly = true
+					}
+				}
+			}
 		}
 	}
-	sep := "&"
-	if strings.HasSuffix(name, "?") || strings.HasSuffix(name, "&") {
-		sep = ""
+
+	if hasTxLock || readOnly {
+		return name, readOnly
 	}
-	return name + sep + "_txlock=immediate"
+
+	if !hasQuery || rawQuery == "" {
+		return pathPart + "?_txlock=immediate" + frag, false
+	}
+	return pathPart + "?" + rawQuery + "&_txlock=immediate" + frag, false
 }
 
 func (d sqlite3Driver) Open(name string) (conn driver.Conn, err error) {
-	conn, err = d.Driver.Open(ensureSQLiteTxLock(name))
+	dsn, readOnly := prepareSQLiteDSN(name)
+	conn, err = d.Driver.Open(dsn)
 	if err != nil {
 		return
 	}
 	// Set busy_timeout BEFORE journal_mode so even opening a fresh pooled
 	// connection during contention waits instead of failing immediately.
-	// WAL lets readers coexist with the writer; larger autocheckpoint and page
-	// cache reduce checkpoint thrashing and B-tree page reloads on bulk writes.
-	for _, pragma := range []string{
+	// Skip write-capable pragmas on mode=ro connections to avoid SQLITE_READONLY.
+	pragmas := []string{
 		fmt.Sprintf("PRAGMA busy_timeout = %d;", sqliteBusyTimeoutMS),
-		"PRAGMA journal_mode = WAL;",
-		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA temp_store = MEMORY;",
-		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d;", sqliteWALAutoCheckpoint),
 		fmt.Sprintf("PRAGMA cache_size = %d;", sqliteCacheSizeKiB),
-	} {
+	}
+	if !readOnly {
+		pragmas = []string{
+			fmt.Sprintf("PRAGMA busy_timeout = %d;", sqliteBusyTimeoutMS),
+			"PRAGMA journal_mode = WAL;",
+			"PRAGMA synchronous = NORMAL;",
+			"PRAGMA foreign_keys = ON;",
+			"PRAGMA temp_store = MEMORY;",
+			fmt.Sprintf("PRAGMA wal_autocheckpoint = %d;", sqliteWALAutoCheckpoint),
+			fmt.Sprintf("PRAGMA cache_size = %d;", sqliteCacheSizeKiB),
+		}
+	}
+	for _, pragma := range pragmas {
 		if _, err = conn.(sqlite3DriverConn).Exec(pragma, nil); err != nil {
 			_ = conn.Close()
 			return

@@ -18,7 +18,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -51,8 +53,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.PostgresURL == "" {
 		return nil, fmt.Errorf("PostgreSQL URL is required")
 	}
+	const maxParentBatchSize = 32767 // 2 params/row stays under PG's 65535 limit
 	if opts.ParentBatchSize <= 0 {
 		opts.ParentBatchSize = 5000
+	} else if opts.ParentBatchSize > maxParentBatchSize {
+		opts.ParentBatchSize = maxParentBatchSize
 	}
 	logf := opts.Logf
 	if logf == nil {
@@ -73,7 +78,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	// Open SQLite strictly read-only (while still honoring committed WAL frames).
-	sqDSN := fmt.Sprintf("file:%s?mode=ro", opts.SQLitePath)
+	// Encode the path as an RFC 3986 file URI so characters like '#', '?', '%',
+	// and spaces cannot corrupt query/fragment parsing.
+	sqDSN, err := sqliteReadOnlyDSN(opts.SQLitePath)
+	if err != nil {
+		return nil, fmt.Errorf("build SQLite URI for %q: %w", opts.SQLitePath, err)
+	}
 	sqDB, err := sql.Open("sqlite", sqDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite %q: %w", opts.SQLitePath, err)
@@ -190,6 +200,19 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	rep.Committed = true
 	logf("Migration committed successfully (%d tables).", len(rep.Tables))
 	return rep, nil
+}
+
+func sqliteReadOnlyDSN(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "mode=ro",
+	}
+	return u.String(), nil
 }
 
 // topologicalTables orders Ent schema tables so every FK target appears before

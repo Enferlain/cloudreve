@@ -13,6 +13,11 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 | `2673fb15` | `chore(nix): pin flake inputs/hashes, upgrade Go to 1.27.5, and wire OptionOverwrite in master` |
 | `cd287f05` | `fix(shared_with_me): enable collaborative ACL uploads/actions, owner policy loading, and breadcrumbs` |
 | `8dae6100` | `fix(user): clean up SSO bindings and foreign keys on account deletion` |
+| `69dba5ef` | `fix(storage): make storage accounting atomic, skip zero diffs, and use typed DB errors` |
+| `49038eb2` | `fix(queue): persist task transitions before side effects, fix scheduler heap, and handle transient errors` |
+| `cee6ecc8` | `fix(sqlite): default to _txlock=immediate, set busy_timeout first, and tune WAL/cache pragmas` |
+| `66c792f4` | `feat(dbmigrate): add offline schema-aware SQLite-to-PostgreSQL migrator with PG18 validation` |
+| `8375c350` | `fix(retention): batch hard-deletes for tasks/activity, add opt-in task cleanup, and document recovery` |
 
 ## Changes by Area
 

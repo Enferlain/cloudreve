@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
@@ -73,7 +74,9 @@ func (t *Tx) AppendStorageDiff(diff StorageDiff) {
 	}
 
 	if root.storageDiff == nil {
-		root.storageDiff = diff
+		if diff != nil {
+			root.storageDiff = maps.Clone(diff)
+		}
 	} else {
 		root.storageDiff.Merge(diff)
 	}

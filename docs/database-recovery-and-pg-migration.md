@@ -59,7 +59,7 @@ SELECT u.id, u.email, u.storage AS recorded_bytes,
 FROM users u
 LEFT JOIN files f ON f.owner_id = u.id AND f.type = 0
 LEFT JOIN file_entities fe ON fe.file_id = f.id
-LEFT JOIN entities e ON e.id = fe.entity_id
+LEFT JOIN entities e ON e.id = fe.entity_id AND e.deleted_at IS NULL
 WHERE u.id = 4
 GROUP BY u.id;
 ```
@@ -91,8 +91,8 @@ task_retention_days = 14
 
 ## 3. Existing Retention Mechanisms & What Changed
 
-- **`activity_events` (`533.98 MiB`, 56% of DB):** `cron_audit_cleanup` already existed (`service/admin/event_cron.go`), but neither `cron_audit_cleanup` nor `audit_log_retention_days` was seeded/enabled by default (`0` = keep forever). `activityClient.DeleteBefore` now deletes in **1,000-row batches** instead of one unbounded `DELETE`.
-- **`tasks` (`231.59 MiB`, 24% of DB):** No automatic retention cron existed, and manual admin `CleanupTask` (`taskClient.DeleteBy` / `DeleteByIDs`) omitted `schema.SkipSoftDelete(ctx)` — so manual cleanup only **soft-deleted** rows (`UPDATE tasks SET deleted_at = ...`) without reclaiming space. Both `DeleteBy` and `DeleteByIDs` now hard-delete (`DeleteBy` in 1,000-row batches), and opt-in `cron_task_cleanup` / `task_retention_days` (default `0`, off) only ever removes `completed` and `canceled` rows.
+- **`activity_events` (`533.98 MiB`, 56% of DB):** `cron_audit_cleanup` already existed (`service/admin/event_cron.go`) and defaults to `@hourly` via `settingProvider.Cron` (running as a no-op because `audit_log_retention_days` defaults to `0` = keep forever). `activityClient.DeleteBefore` now deletes in **1,000-row batches** instead of one unbounded `DELETE`.
+- **`tasks` (`231.59 MiB`, 24% of DB):** No automatic retention cron existed, and manual admin `CleanupTask` (`taskClient.DeleteBy` / `DeleteByIDs`) omitted `schema.SkipSoftDelete(ctx)` — so manual cleanup only **soft-deleted** rows (`UPDATE tasks SET deleted_at = ...`) without reclaiming space. Both `DeleteBy` and `DeleteByIDs` now hard-delete (`DeleteBy` in 1,000-row batches), and opt-in `cron_task_cleanup` / `task_retention_days` (default `0`, no-op even when `@hourly`) only ever removes `completed` and `canceled` rows.
 
 ## 4. Offline Migration to PostgreSQL 18 (Non-Superuser Role)
 

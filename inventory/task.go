@@ -134,8 +134,21 @@ func (c *taskClient) New(ctx context.Context, task *TaskArgs) (*ent.Task, error)
 }
 
 func (c *taskClient) DeleteByIDs(ctx context.Context, ids ...int) error {
-	_, err := c.client.Task.Delete().Where(task.IDIn(ids...)).Exec(schema.SkipSoftDelete(ctx))
-	return err
+	if len(ids) == 0 {
+		return nil
+	}
+	hardDeleteCtx := schema.SkipSoftDelete(ctx)
+	chunkSize := c.maxSQlParam
+	if chunkSize <= 0 {
+		chunkSize = 999
+	}
+	for i := 0; i < len(ids); i += chunkSize {
+		end := min(i+chunkSize, len(ids))
+		if _, err := c.client.Task.Delete().Where(task.IDIn(ids[i:end]...)).Exec(hardDeleteCtx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *taskClient) HideByIDs(ctx context.Context, ownerID int, ids ...int) error {

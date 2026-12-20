@@ -408,3 +408,68 @@ func TestSchedulerNoHeadOfLineBlockingAndFIFOOrder(t *testing.T) {
 	require.Nil(t, got3)
 	require.ErrorIs(t, err, ErrNoTaskInQueue)
 }
+
+// Regression for Flash review finding: concurrent CancelTask vs work must
+// serialize per-task transitions so a canceled task is never resurrected and
+// SuspendingTasks never underflows.
+func TestCancelTaskVsWorkNoRaceOrUnderflow(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewConsoleLogger(logging.LevelError)
+	client, rawTC, u := openQueueTestDB(t)
+	reg := NewTaskRegistry()
+	q := New(logger, rawTC, reg, &testDep{l: logger},
+		WithName("cancel-race-q"),
+		WithWorkerCount(1),
+		WithMaxTaskExecution(5*time.Second),
+	).(*queue)
+
+	for i := 0; i < 20; i++ {
+		doCalled := atomic.Bool{}
+		tk := &stubDBTask{
+			DBTask: &DBTask{
+				DirectOwner: u,
+				Task:        &ent.Task{Type: MediaMetaTaskType, PublicState: &types.TaskPublicState{}},
+			},
+			doFn: func(ctx context.Context) (task.Status, error) {
+				doCalled.Store(true)
+				return task.StatusCompleted, nil
+			},
+		}
+		require.NoError(t, q.QueueTask(ctx, tk))
+		// Mark suspending in DB & memory to exercise DecSuspendingTask path.
+		res, err := rawTC.Update(ctx, snapshotTaskModel(tk), &inventory.TaskArgs{
+			Status:      task.StatusSuspending,
+			PublicState: &types.TaskPublicState{},
+		})
+		require.NoError(t, err)
+		tk.OnPersisted(res)
+		q.metric.IncSuspendingTask()
+
+		var wg sync.WaitGroup
+		var canceled atomic.Bool
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			canceled.Store(q.CancelTask(ctx, tk.ID()))
+		}()
+		go func() {
+			defer wg.Done()
+			q.metric.IncBusyWorker()
+			q.work(tk)
+		}()
+		wg.Wait()
+
+		// SuspendingTasks must never underflow (go negative / huge uint64).
+		require.Equal(t, 0, q.SuspendingTasks(), "SuspendingTasks must return to exactly 0 on iteration %d", i)
+
+		persisted, err := client.Task.Get(ctx, tk.ID())
+		require.NoError(t, err)
+		if canceled.Load() {
+			require.False(t, doCalled.Load(), "canceled task must never execute Do() (iter %d)", i)
+			require.Equal(t, task.StatusCanceled, persisted.Status)
+		} else {
+			require.True(t, doCalled.Load())
+			require.Equal(t, task.StatusCompleted, persisted.Status)
+		}
+	}
+}

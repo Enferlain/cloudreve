@@ -235,6 +235,11 @@ func (q *queue) CancelTask(ctx context.Context, taskID int) bool {
 	if t.Status() != task.StatusQueued && t.Status() != task.StatusSuspending {
 		return false
 	}
+	unlock := lockTaskTransition(t)
+	defer unlock()
+	if t.Status() != task.StatusQueued && t.Status() != task.StatusSuspending {
+		return false
+	}
 	return q.transitStatus(ctx, t, task.StatusCanceled) == nil
 }
 
@@ -258,12 +263,15 @@ func (q *queue) work(t Task) {
 		q.schedule()
 	}()
 
-	// Canceled while waiting in the scheduler; nothing to run.
+	// Serialize the initial queued/suspending -> processing transition against
+	// concurrent CancelTask calls so a canceled task is never resurrected.
+	unlock := lockTaskTransition(t)
 	if t.Status() == task.StatusCanceled {
+		unlock()
 		return
 	}
-
 	err = q.transitStatus(ctx, t, task.StatusProcessing)
+	unlock()
 	if err != nil {
 		l.Error("failed to transit task %d to processing: %s", t.ID(), err.Error())
 		if inventory.IsTransientDBError(err) && atomic.LoadInt32(&q.stopFlag) != 1 {
