@@ -855,6 +855,19 @@ func isMissingPlaceholderError(err error) bool {
 	if ent.IsNotFound(err) || errors.Is(err, fs.ErrEntityNotExist) {
 		return true
 	}
+	var ae *serializer.AggregateError
+	if errors.As(err, &ae) {
+		raw := ae.Raw()
+		if len(raw) == 0 {
+			return false
+		}
+		for _, sub := range raw {
+			if !isMissingPlaceholderError(sub) {
+				return false
+			}
+		}
+		return true
+	}
 	var appErr serializer.AppError
 	return errors.As(err, &appErr) && appErr.Code == serializer.CodeNotFound
 }

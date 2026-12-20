@@ -1202,11 +1202,11 @@ func (f *fileClient) CreateFile(ctx context.Context, root *ent.File, args *Creat
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to get linked entity: %v", err)
 		}
-		// Guard against racing with entity recycling: only link an entity whose
-		// reference_count is still > 0.
+		// Guard against racing with entity recycling: execute the conditional
+		// refcount increment as a standalone UPDATE (without AddFile) so Ent
+		// keeps `reference_count > 0` in the UPDATE WHERE clause on PostgreSQL.
 		n, err := f.client.Entity.Update().
 			Where(entity.ID(linked.ID), entity.ReferenceCountGT(0)).
-			AddFile(newFile).
 			AddReferenceCount(1).
 			Save(ctx)
 		if err != nil {
@@ -1214,6 +1214,9 @@ func (f *fileClient) CreateFile(ctx context.Context, root *ent.File, args *Creat
 		}
 		if n == 0 {
 			return nil, nil, nil, fmt.Errorf("linked entity %d is no longer referenced", linked.ID)
+		}
+		if err := f.client.Entity.UpdateOneID(linked.ID).AddFile(newFile).Exec(ctx); err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to attach linked entity %d to file: %v", linked.ID, err)
 		}
 		if err := f.client.File.UpdateOne(newFile).SetPrimaryEntity(linked.ID).SetSize(linked.Size).Exec(ctx); err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to set primary entity: %v", err)
