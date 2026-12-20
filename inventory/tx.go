@@ -213,35 +213,57 @@ func Commit(tx *Tx) error {
 	return err
 }
 
-// CommitWithStorageDiff commits the transaction and applies the accumulated
-// storage diff. Only the outermost (non-inherited) transaction performs the
-// commit and the storage mutation.
+// CommitWithStorageDiff applies any accumulated non-zero storage diff inside
+// the transaction and then commits it atomically. Only the outermost
+// (non-inherited) transaction performs the storage mutation and commit.
 //
-// Quota enforcement is done UPFRONT via Tx.ReserveStorage, not here. This
-// function's role is to (a) commit the tx, and (b) apply any residual
-// storage diff produced by CreateEntity / CapEntities / etc. Tx.ReserveStorage
-// pre-emits a matching negative diff, so pre-reserved sizes are netted out
-// against the positive diff CreateEntity appends later. Residual is applied
-// AFTER commit via ApplyStorageDiff (auto-commit, safe to retry on
-// deadlock).
+// Quota enforcement is done UPFRONT via Tx.ReserveStorage, which pre-emits a
+// matching negative diff so pre-reserved sizes net out to zero against the
+// positive diff appended later by CreateEntity / CreateFile. When the net
+// diff is zero, no UPDATE users statement is executed at all.
+//
+// When a non-zero residual remains, it is applied inside the same transaction
+// (in ascending user ID order, with NO retry) before Commit. If applying the
+// diff fails, the transaction is rolled back, AfterCompletion callbacks run,
+// AfterCommit callbacks are discarded, and the error is returned. Commit itself
+// is never retried because a failed Commit may have an ambiguous outcome.
 func CommitWithStorageDiff(ctx context.Context, tx *Tx, l logging.Logger, uc UserClient) error {
-	committed, err := commit(tx)
-	if err != nil {
-		if committed {
-			tx.runAfterCompletion()
-		}
-		return err
-	}
-
-	if !committed {
+	if tx.inherited {
 		return nil
 	}
-
-	if err := uc.ApplyStorageDiff(ctx, tx.storageDiff); err != nil {
-		l.Error("Failed to apply storage diff", "error", err)
+	if tx.finished {
+		return fmt.Errorf("transaction already finished")
 	}
 
-	tx.runAfterCompletion()
-	tx.runAfterCommit()
-	return nil
+	if len(tx.storageDiff.NonZeroUserIDs()) > 0 {
+		if uc == nil {
+			rbErr := Rollback(tx)
+			err := fmt.Errorf("cannot apply non-zero storage diff: user client is nil")
+			if rbErr != nil {
+				return fmt.Errorf("%w (rollback error: %v)", err, rbErr)
+			}
+			return err
+		}
+
+		txCtx := context.WithValue(ctx, TxCtx{}, tx)
+		txUc := uc.SetClient(tx.tx.Client()).(UserClient)
+		if err := txUc.ApplyStorageDiff(txCtx, tx.storageDiff); err != nil {
+			if l != nil {
+				l.Error("Failed to apply storage diff inside transaction; rolling back: %s", err)
+			}
+			if rbErr := Rollback(tx); rbErr != nil {
+				return fmt.Errorf("failed to apply storage diff: %w (rollback error: %v)", err, rbErr)
+			}
+			return fmt.Errorf("failed to apply storage diff: %w", err)
+		}
+	}
+
+	committed, err := commit(tx)
+	if committed {
+		tx.runAfterCompletion()
+		if err == nil {
+			tx.runAfterCommit()
+		}
+	}
+	return err
 }

@@ -461,13 +461,18 @@ func (f *DBFS) VersionControl(ctx context.Context, path *fs.URI, versionId int, 
 	}
 
 	if delete {
-		storageDiff, err := f.deleteEntity(ctx, target, versionId)
+		_, tx, txCtx, err := inventory.WithTx(ctx, f.fileClient)
 		if err != nil {
+			return nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
+		}
+		storageDiff, err := f.deleteEntity(txCtx, target, versionId)
+		if err != nil {
+			_ = inventory.Rollback(tx)
 			return nil, err
 		}
-
-		if err := f.userClient.ApplyStorageDiff(ctx, storageDiff); err != nil {
-			f.l.Error("Failed to apply storage diff after deleting version: %s", err)
+		tx.AppendStorageDiff(storageDiff)
+		if err := inventory.CommitWithStorageDiff(txCtx, tx, f.l, f.userClient); err != nil {
+			return nil, serializer.NewError(serializer.CodeDBError, "Failed to commit version deletion", err)
 		}
 		return nil, nil
 	} else {
@@ -830,13 +835,14 @@ func (f *DBFS) deleteEntity(ctx context.Context, target *File, entityId int) (in
 		return nil, fs.ErrEntityNotExist.WithError(fmt.Errorf("version not found"))
 	}
 
-	diff, err := f.fileClient.UnlinkEntity(ctx, targetVersion.Model(), target.Model, target.Owner())
+	fc, _ := inventory.InheritTx(ctx, f.fileClient)
+	diff, err := fc.UnlinkEntity(ctx, targetVersion.Model(), target.Model, target.Owner())
 	if err != nil {
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to unlink entity", err)
 	}
 
 	if targetVersion.UploadSessionID() != nil {
-		err = f.fileClient.RemoveMetadata(ctx, target.Model, MetadataUploadSessionID)
+		err = fc.RemoveMetadata(ctx, target.Model, MetadataUploadSessionID)
 		if err != nil {
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to remove upload session metadata", err)
 		}

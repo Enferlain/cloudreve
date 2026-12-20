@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"entgo.io/ent/dialect/sql"
@@ -120,6 +121,34 @@ type StorageDiff map[int]int64
 
 func (s *StorageDiff) Merge(diff StorageDiff) {
 	for k, v := range diff {
+		if v == 0 {
+			continue
+		}
+		if *s == nil {
+			*s = make(StorageDiff)
+		}
 		(*s)[k] += v
+		if (*s)[k] == 0 {
+			delete(*s, k)
+		}
 	}
+}
+
+// NonZeroUserIDs returns the user IDs with non-zero storage deltas in
+// ascending order for deterministic lock acquisition ordering.
+func (s StorageDiff) NonZeroUserIDs() []int {
+	if len(s) == 0 {
+		return nil
+	}
+	uids := make([]int, 0, len(s))
+	for uid, diff := range s {
+		if diff != 0 {
+			uids = append(uids, uid)
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	slices.Sort(uids)
+	return uids
 }

@@ -542,14 +542,19 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 		return entities, indexDiff, err
 	}
 
-	// Delete place holder entity
-	storageDiff, err := f.deleteEntity(ctx, filePrivate, entity.ID())
+	// Delete placeholder entity and update owner storage atomically.
+	_, tx, txCtx, err := inventory.WithTx(ctx, f.fileClient)
 	if err != nil {
+		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
+	}
+	storageDiff, err := f.deleteEntity(txCtx, filePrivate, entity.ID())
+	if err != nil {
+		_ = inventory.Rollback(tx)
 		return nil, nil, fmt.Errorf("failed to delete placeholder entity: %w", err)
 	}
-
-	if err := f.userClient.ApplyStorageDiff(ctx, storageDiff); err != nil {
-		return nil, nil, fmt.Errorf("failed to apply storage diff: %w", err)
+	tx.AppendStorageDiff(storageDiff)
+	if err := inventory.CommitWithStorageDiff(txCtx, tx, f.l, f.userClient); err != nil {
+		return nil, nil, fmt.Errorf("failed to commit placeholder entity deletion: %w", err)
 	}
 
 	return nil, nil, nil

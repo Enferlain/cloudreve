@@ -437,49 +437,37 @@ func (c *userClient) Delete(ctx context.Context, uid int) error {
 }
 
 func (c *userClient) ApplyStorageDiff(ctx context.Context, diffs StorageDiff) error {
+	uids := diffs.NonZeroUserIDs()
+	if len(uids) == 0 {
+		return nil
+	}
+
+	inTx := InTransaction(ctx)
 	ae := serializer.NewAggregateError()
-	for uid, diff := range diffs {
-		err := runWithDeadlockRetry(func() error {
+	for _, uid := range uids {
+		diff := diffs[uid]
+		apply := func() error {
 			return c.client.User.Update().Where(user.ID(uid)).AddStorage(diff).Exec(ctx)
-		})
+		}
+
+		var err error
+		if inTx {
+			// Inside an explicit transaction, propagate transient lock/deadlock
+			// errors immediately so the caller rolls back atomically.
+			err = apply()
+		} else {
+			err = runWithRetry(ctx, apply)
+		}
 		if err != nil {
 			ae.Add(fmt.Sprintf("%d", uid), fmt.Errorf("failed to apply storage diff for user %d: %w", uid, err))
+			if inTx {
+				// Stop immediately inside a transaction: engine may have aborted it.
+				break
+			}
 		}
 	}
 
 	return ae.Aggregate()
-}
-
-// isMySQLDeadlock reports whether err is a MySQL Error 1213 deadlock.
-func isMySQLDeadlock(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "Error 1213")
-}
-
-// runWithDeadlockRetry runs fn up to maxRetries times, backing off between
-// attempts on MySQL Error 1213 (deadlock) errors. Any other error is returned
-// immediately.
-//
-// CAUTION: Only safe for statements that run in AUTO-COMMIT mode. A deadlock
-// on a statement running inside an explicit BEGIN/COMMIT causes InnoDB to
-// roll back the ENTIRE transaction server-side; re-issuing the same statement
-// against the dead tx handle will not resurrect the transaction — it will
-// either error out or silently apply outside the tx. Use this helper only
-// for ApplyStorageDiff (which issues one auto-commit UPDATE per user).
-func runWithDeadlockRetry(fn func() error) error {
-	const maxRetries = 3
-	var lastErr error
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		err := fn()
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if !isMySQLDeadlock(err) || attempt == maxRetries-1 {
-			return err
-		}
-		time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-	}
-	return lastErr
 }
 
 // ReserveStorage atomically adds size bytes to user uid's storage while

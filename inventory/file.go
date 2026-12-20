@@ -1303,6 +1303,9 @@ func (f *fileClient) RemoveStaleEntities(ctx context.Context, file *ent.File) (S
 		}
 	}
 
+	if sizeReduced == 0 {
+		return make(StorageDiff), nil
+	}
 	return map[int]int64{file.OwnerID: sizeReduced * -1}, nil
 }
 
