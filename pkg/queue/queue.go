@@ -197,7 +197,15 @@ func (q *queue) QueueTask(ctx context.Context, t Task) error {
 		q.metric.IncSubmittedTask()
 	}
 
+	if q.registry != nil {
+		// Register before enqueuing so a fast worker completing and calling
+		// registry.Delete cannot race ahead of registry.Set and leak the task.
+		q.registry.Set(t.ID(), t)
+	}
 	if err := q.scheduler.Queue(t); err != nil {
+		if q.registry != nil {
+			q.registry.Delete(t.ID())
+		}
 		return err
 	}
 	owner := ""
@@ -205,9 +213,6 @@ func (q *queue) QueueTask(ctx context.Context, t Task) error {
 		owner = t.Owner().Email
 	}
 	q.logger.Info("New Task with type %q submitted to queue %q by %q", t.Type(), q.name, owner)
-	if q.registry != nil {
-		q.registry.Set(t.ID(), t)
-	}
 
 	return nil
 }

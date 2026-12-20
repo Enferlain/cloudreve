@@ -473,3 +473,74 @@ func TestCancelTaskVsWorkNoRaceOrUnderflow(t *testing.T) {
 		}
 	}
 }
+
+type fastCompleteScheduler struct {
+	inner Scheduler
+	runFn func(Task)
+	err   error
+}
+
+func (s *fastCompleteScheduler) Queue(t Task) error {
+	if s.err != nil {
+		return s.err
+	}
+	if err := s.inner.Queue(t); err != nil {
+		return err
+	}
+	// Simulate a fast worker popping, finishing, and deleting from registry
+	// synchronously before QueueTask returns.
+	if popped, err := s.inner.Request(); err == nil && popped != nil {
+		s.runFn(popped)
+	}
+	return nil
+}
+
+func (s *fastCompleteScheduler) Request() (Task, error) { return s.inner.Request() }
+func (s *fastCompleteScheduler) Shutdown() error        { return s.inner.Shutdown() }
+
+// Regression: QueueTask must register tasks before scheduling so a fast worker
+// completing before QueueTask returns cannot leak the finished task in registry.
+func TestQueueTaskRegistersBeforeSchedulingNoRegistryLeak(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewConsoleLogger(logging.LevelError)
+	_, rawTC, u := openQueueTestDB(t)
+	reg := NewTaskRegistry()
+	q := New(logger, rawTC, reg, &testDep{l: logger},
+		WithName("reg-leak-q"),
+		WithWorkerCount(1),
+		WithMaxTaskExecution(5*time.Second),
+	).(*queue)
+
+	q.scheduler = &fastCompleteScheduler{
+		inner: q.scheduler,
+		runFn: func(taskObj Task) {
+			q.metric.IncBusyWorker()
+			q.work(taskObj)
+		},
+	}
+
+	tk := &stubDBTask{
+		DBTask: &DBTask{
+			DirectOwner: u,
+			Task:        &ent.Task{Type: MediaMetaTaskType, PublicState: &types.TaskPublicState{}},
+		},
+		doFn: func(ctx context.Context) (task.Status, error) {
+			return task.StatusCompleted, nil
+		},
+	}
+	require.NoError(t, q.QueueTask(ctx, tk))
+	_, stillRegistered := reg.Get(tk.ID())
+	require.False(t, stillRegistered, "completed task must not leak in queue registry")
+
+	// Also verify enqueue failure removes the pre-registered entry.
+	q.scheduler = &fastCompleteScheduler{err: ErrMaxCapacity}
+	tkFail := &stubDBTask{
+		DBTask: &DBTask{
+			DirectOwner: u,
+			Task:        &ent.Task{Type: MediaMetaTaskType, PublicState: &types.TaskPublicState{}},
+		},
+	}
+	require.ErrorIs(t, q.QueueTask(ctx, tkFail), ErrMaxCapacity)
+	_, stillRegistered = reg.Get(tkFail.ID())
+	require.False(t, stillRegistered, "failed-to-enqueue task must be removed from queue registry")
+}
