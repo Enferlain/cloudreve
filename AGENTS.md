@@ -35,6 +35,10 @@ Checked in this workspace:
 - `govulncheck` — not installed globally in PATH; run via `nix shell` or `go run golang.org/x/vuln/cmd/govulncheck@latest -mode=binary ./result/bin/cloudreve` when auditing.
 - Remotes: `origin` (`https://github.com/Enferlain/cloudreve`), `upstream` (`https://github.com/Dvorinka/cloudreve.git`).
 
+### Subagents
+
+Before handoff always use a subagent of a lower tier (or medium effort) to review the finished work and address its findings before committing.
+
 ## Common Commands
 
 ### Backend (Go)
