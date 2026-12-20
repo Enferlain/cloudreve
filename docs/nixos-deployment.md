@@ -98,7 +98,12 @@ cron_entity_collect = @daily
 cron_trash_bin_collect = @daily
 cron_oauth_cred_refresh = off
 cron_grant_expire = off
+; Opt-in retention cleanup for completed/canceled tasks (0 = disabled by default)
+cron_task_cleanup = @daily
+task_retention_days = 14
 ```
+
+> **PostgreSQL 18 note:** When migrating from SQLite to PostgreSQL 18 (see [`docs/database-recovery-and-pg-migration.md`](database-recovery-and-pg-migration.md)), replace the `[Database]` section with `Type = postgres`, `Host`, `Port`, `User`, `Password`, `Name`, and `SSLMode`, and order the systemd unit after PostgreSQL (`systemd.services.cloudreve = { after = [ "postgresql.service" ]; requires = [ "postgresql.service" ]; };`).
 
 ### Initial Administrator Provisioning & Associating Authelia (`sso_auto_link_by_email = 0`)
 

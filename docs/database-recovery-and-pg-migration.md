@@ -118,10 +118,14 @@ Stop the Cloudreve service so no active `-wal` file remains (or take a consisten
 > Always run `--dry-run` against a **disposable rehearsal database**, then execute the real migration against a freshly created empty production database.
 
 ```bash
+# Prefer PGPASSWORD or ~/.pgpass instead of embedding passwords on the CLI
+# (command-line arguments are visible in /proc/<pid>/cmdline and shell history).
+read -rsp "PG password: " PGPASSWORD && echo && export PGPASSWORD
 cloudreve migrate-pg \
   --sqlite /var/lib/cloudreve/cloudreve.db \
-  --postgres-url "postgres://cloudreve:<strong-secret>@127.0.0.1:5432/cloudreve_rehearsal?sslmode=disable" \
+  --postgres-url "postgres://cloudreve@127.0.0.1:5432/cloudreve_rehearsal?sslmode=disable" \
   --dry-run
+# Keep PGPASSWORD exported for Step 4, then run `unset PGPASSWORD` afterward.
 ```
 
 This creates the Ent schema (if missing), verifies source/target schema compatibility, refuses non-empty targets, copies all 31 tables in FK topological order with **normal constraint enforcement** (two-pass load for self-referencing `files.file_children`), preserves all exact IDs and soft-deleted rows, resets all 28 sequences to `max(sqlite_sequence, MAX(id))`, verifies row counts / `MAX(id)` / active counts / sequence states / storage byte totals / normalized SHA-256 content checksums (`users`, `settings`, `storage_policies`, `files`, `entities`, `file_entities`), and rolls back row writes.

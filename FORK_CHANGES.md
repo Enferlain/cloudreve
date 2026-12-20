@@ -114,6 +114,16 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
   - Uses Hungarian CLDR numeral conventions (singular noun after counts), dayjs duration bracketed labels (`s [másodperc]`, `m [perc] s [másodperc]`, `H [óra] m [perc]`, `{{d}} nap`), and locale codes (`hu_HU` / `hu`).
   - PDF.js already ships Hungarian at `frontend/public/assets/pdfjs/locale/hu/viewer.ftl`. No backend changes needed.
 
+### 10. Final Production-Readiness Audit Fixes
+- `pkg/queue/queue.go`, `pkg/queue/reliability_test.go`: Register tasks in `q.registry` before calling `q.scheduler.Queue(t)` (removing the entry on enqueue failure) so fast worker completion cannot race ahead of `registry.Set` and leak finished task objects.
+- `frontend/src/component/Uploader/{stats.ts,stats.test.ts,UploadProgressBanner.tsx,TaskListIconButton.tsx,Uploader.tsx,Popup/TaskList.tsx}`:
+  - Compute partial zero-byte batch percentages from `finishedFiles / nonCanceled` instead of returning `0%`.
+  - Cap displayed progress below `100%` (`99%` banner / `99.9%` expanded & tooltip) whenever `phase !== "completed"` and non-canceled files remain unfinished.
+  - Localize elapsed duration strings (`elapsedLessThanSecond`, `elapsedSec`, `elapsedMinSec`, `elapsedHourMin`, `elapsedHourMinSec`) and pass `i18n.language` to `.toLocaleString(locale)`.
+  - Fix hardcoded `aria-label="Close"` and missing `t`/`locale` memo deps in `TaskList.tsx`.
+- `frontend/public/locales/hu-HU/application.json`: Refine `fileManager.auto` (`"Automatikus"`).
+- `docs/database-recovery-and-pg-migration.md`, `docs/nixos-deployment.md`: Recommend `PGPASSWORD`/`~/.pgpass` for `migrate-pg` and document PostgreSQL 18 systemd ordering and `task_retention_days` defaults.
+
 ## Rebase Notes
 
 When updating from `upstream/master`:
