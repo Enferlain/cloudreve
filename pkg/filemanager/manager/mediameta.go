@@ -154,7 +154,7 @@ func (m *manager) ExtractAndSaveMediaMeta(ctx context.Context, uri *fs.URI, enti
 		if err := m.fs.PatchMetadata(ctx, []*fs.URI{uri}, lo.Map(metas, func(i driver.MediaMeta, index int) fs.MetadataPatch {
 			return fs.MetadataPatch{
 				Key:   fmt.Sprintf("%s:%s", i.Type, i.Key),
-				Value: i.Value,
+				Value: mediameta.SanitizeText(i.Value),
 			}
 		})...); err != nil {
 			if inventory.IsTransientDBError(err) {

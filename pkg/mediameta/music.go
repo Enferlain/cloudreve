@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/driver"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager/entitysource"
@@ -144,7 +146,25 @@ func (a *musicExtractor) Extract(ctx context.Context, ext string, source entitys
 
 	for i := 0; i < len(metas); i++ {
 		metas[i].Type = driver.MediaTypeMusic
+		metas[i].Value = SanitizeText(metas[i].Value)
 	}
 
 	return metas, nil
+}
+
+// SanitizeText ensures extracted media metadata is valid UTF-8 and free of
+// embedded NUL bytes (both required by PostgreSQL text columns). Valid strings
+// are returned unchanged. When the tag format does not reliably identify a
+// legacy encoding (for example ID3v1, or malformed UTF-8 in ID3v2/Vorbis/MP4),
+// invalid byte sequences are replaced with U+FFFD rather than guessing a
+// codepage.
+func SanitizeText(s string) string {
+	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) {
+		return s
+	}
+	cleaned := strings.ReplaceAll(s, "\x00", "")
+	if utf8.ValidString(cleaned) {
+		return cleaned
+	}
+	return strings.ToValidUTF8(cleaned, "\uFFFD")
 }
