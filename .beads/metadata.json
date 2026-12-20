@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "cloudreve",
+  "project_id": "4080b89e-4cce-4b9c-80ca-ace0107c5ffe"
+}

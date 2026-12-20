@@ -48,3 +48,9 @@ pkg/util/test/
 .desloppify/
 scorecard.png
 upstream-report.md
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
