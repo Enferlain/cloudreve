@@ -1,0 +1,303 @@
+package dbmigrate
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/schema"
+	"entgo.io/ent/schema/field"
+	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/migrate"
+	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
+	enttask "github.com/cloudreve/Cloudreve/v4/ent/task"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
+	"github.com/gofrs/uuid"
+	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
+)
+
+func TestTopologicalTablesIncludesAllAndRespectsFKs(t *testing.T) {
+	ordered, err := topologicalTables(migrate.Tables)
+	require.NoError(t, err)
+	require.Len(t, ordered, len(migrate.Tables))
+
+	pos := make(map[string]int, len(ordered))
+	for i, tbl := range ordered {
+		pos[tbl.Name] = i
+	}
+	for _, tbl := range ordered {
+		for _, fk := range tbl.ForeignKeys {
+			if fk.RefTable == nil || fk.RefTable.Name == tbl.Name {
+				continue
+			}
+			require.Less(t, pos[fk.RefTable.Name], pos[tbl.Name],
+				"parent table %s must precede %s", fk.RefTable.Name, tbl.Name)
+		}
+	}
+	require.True(t, selfReferenceColumns(migrate.FilesTable)["file_children"])
+}
+
+func TestConvertSQLiteValueStrictness(t *testing.T) {
+	// bool
+	b, err := convertSQLiteValue("t", &schema.Column{Name: "b", Type: field.TypeBool}, int64(1))
+	require.NoError(t, err)
+	require.Equal(t, true, b)
+	_, err = convertSQLiteValue("t", &schema.Column{Name: "b", Type: field.TypeBool}, int64(2))
+	require.Error(t, err)
+
+	// time
+	tm, err := convertSQLiteValue("t", &schema.Column{Name: "tm", Type: field.TypeTime}, "2026-12-20 10:30:00+01:00")
+	require.NoError(t, err)
+	require.Equal(t, time.Date(2026, 12, 20, 9, 30, 0, 0, time.UTC), tm)
+
+	// json
+	j, err := convertSQLiteValue("t", &schema.Column{Name: "j", Type: field.TypeJSON}, `{"a":1}`)
+	require.NoError(t, err)
+	require.Equal(t, `{"a":1}`, j)
+	_, err = convertSQLiteValue("t", &schema.Column{Name: "j", Type: field.TypeJSON}, `{bad json`)
+	require.Error(t, err)
+	_, err = convertSQLiteValue("t", &schema.Column{Name: "j", Type: field.TypeJSON}, []byte("{\"a\":\"x\x00y\"}"))
+	require.Error(t, err)
+
+	// uuid (string & 16-byte blob)
+	u := uuid.Must(uuid.NewV4())
+	gotU, err := convertSQLiteValue("t", &schema.Column{Name: "u", Type: field.TypeUUID}, u.Bytes())
+	require.NoError(t, err)
+	require.Equal(t, u.String(), gotU)
+	_, err = convertSQLiteValue("t", &schema.Column{Name: "u", Type: field.TypeUUID}, "not-a-uuid")
+	require.Error(t, err)
+
+	// string NUL rejection
+	_, err = convertSQLiteValue("t", &schema.Column{Name: "s", Type: field.TypeString}, "abc\x00def")
+	require.Error(t, err)
+
+	// NULL passes through
+	n, err := convertSQLiteValue("t", &schema.Column{Name: "s", Type: field.TypeString}, nil)
+	require.NoError(t, err)
+	require.Nil(t, n)
+
+	// quoteRegclass
+	require.Equal(t, `"public"."files_id_seq"`, quoteRegclass("public.files_id_seq"))
+	require.Equal(t, `"public"."files_id_seq"`, quoteRegclass(`"public"."files_id_seq"`))
+}
+
+func buildSyntheticSQLiteDB(t *testing.T, numTasks, numEvents, numFiles int) (string, int64) {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "source.db")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(DELETE)")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	var fk int
+	require.NoError(t, db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk))
+	require.Equal(t, 1, fk)
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, db)))
+	require.NoError(t, client.Schema.Create(ctx))
+
+	// Seed core entities with non-trivial types (bitsets, JSON, UUIDs, soft deletes, self-ref tree).
+	perms := &boolset.BooleanSet{}
+	boolset.Sets(map[int]bool{0: true, 3: true}, perms)
+	grp, err := client.Group.Create().SetName("users").SetPermissions(perms).SetSettings(&types.GroupSetting{}).Save(ctx)
+	require.NoError(t, err)
+
+	policy, err := client.StoragePolicy.Create().
+		SetName("local").SetType(string(types.PolicyTypeLocal)).
+		SetDirNameRule("uploads").SetFileNameRule("{originname}").
+		SetSettings(&types.PolicySetting{ChunkSize: 25 << 20, PreAllocate: true}).Save(ctx)
+	require.NoError(t, err)
+
+	u, err := client.User.Create().
+		SetEmail("owner@example.com").SetNick("Owner").SetGroupID(grp.ID).
+		SetStorage(123456789).SetSettings(&types.UserSetting{Language: "en-US"}).Save(ctx)
+	require.NoError(t, err)
+
+	// Create and hard-delete a high-ID user to prove sqlite_sequence high-water mark preservation!
+	_, err = db.ExecContext(ctx, `INSERT INTO users (id, created_at, updated_at, email, nick, group_users, status, storage, credits, dl_traffic, stream_traffic, vault_folder) VALUES (500, datetime('now'), datetime('now'), 'deleted@example.com', 'Deleted', ?, 'active', 0, 0, -1, -1, 0)`, grp.ID)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `DELETE FROM users WHERE id = 500`)
+	require.NoError(t, err)
+	var seqHigh int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name = 'users'`).Scan(&seqHigh))
+	require.GreaterOrEqual(t, seqHigh, int64(500))
+
+	// Create a soft-deleted setting to prove soft-deleted rows are preserved.
+	sDel, err := client.Setting.Create().SetName("soft_deleted_key").SetValue("keep-me").Save(ctx)
+	require.NoError(t, err)
+	require.NoError(t, client.Setting.DeleteOneID(sDel.ID).Exec(ctx))
+
+	// Nested folders: root -> music -> album -> tracks
+	root, err := client.File.Create().SetName("").SetOwnerID(u.ID).SetType(int(types.FileTypeFolder)).SetStoragePoliciesID(policy.ID).Save(ctx)
+	require.NoError(t, err)
+	music, err := client.File.Create().SetName("music").SetOwnerID(u.ID).SetType(int(types.FileTypeFolder)).SetParent(root).SetStoragePoliciesID(policy.ID).Save(ctx)
+	require.NoError(t, err)
+	album, err := client.File.Create().SetName("album").SetOwnerID(u.ID).SetType(int(types.FileTypeFolder)).SetParent(music).SetStoragePoliciesID(policy.ID).Save(ctx)
+	require.NoError(t, err)
+
+	// Bulk raw inserts into SQLite for fast realistic synthetic dataset generation.
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	fileStmt, err := tx.PrepareContext(ctx, `INSERT INTO files (id, created_at, updated_at, type, name, size, is_symbolic, file_children, storage_policy_files, owner_id) VALUES (?, ?, ?, 0, ?, ?, 0, ?, ?, ?)`)
+	require.NoError(t, err)
+	entStmt, err := tx.PrepareContext(ctx, `INSERT INTO entities (id, created_at, updated_at, type, source, size, reference_count, upload_session_id, storage_policy_entities, created_by) VALUES (?, ?, ?, 0, ?, ?, 1, ?, ?, ?)`)
+	require.NoError(t, err)
+	feStmt, err := tx.PrepareContext(ctx, `INSERT INTO file_entities (file_id, entity_id) VALUES (?, ?)`)
+	require.NoError(t, err)
+	metaStmt, err := tx.PrepareContext(ctx, `INSERT INTO metadata (created_at, updated_at, name, value, is_public, file_id) VALUES (?, ?, 'music:artist', 'Test Artist', 1, ?)`)
+	require.NoError(t, err)
+	for i := 0; i < numFiles; i++ {
+		fid := album.ID + 1 + i
+		eid := i + 1
+		name := fmt.Sprintf("track-%06d.flac", i)
+		sz := int64(1024 * (i%100 + 1))
+		var sid any
+		if i%5 == 0 {
+			sid = uuid.Must(uuid.NewV4()).String()
+		}
+		_, err = fileStmt.ExecContext(ctx, fid, now, now, name, sz, album.ID, policy.ID, u.ID)
+		require.NoError(t, err)
+		_, err = entStmt.ExecContext(ctx, eid, now, now, "uploads/"+name, sz, sid, policy.ID, u.ID)
+		require.NoError(t, err)
+		_, err = feStmt.ExecContext(ctx, fid, eid)
+		require.NoError(t, err)
+		_, err = metaStmt.ExecContext(ctx, now, now, fid)
+		require.NoError(t, err)
+	}
+	require.NoError(t, fileStmt.Close())
+	require.NoError(t, entStmt.Close())
+	require.NoError(t, feStmt.Close())
+	require.NoError(t, metaStmt.Close())
+
+	// Also insert one ACL entry with NULL subject_id (anonymous) to test unique index NULL semantics.
+	_, err = tx.ExecContext(ctx, `INSERT INTO acl_entries (created_at, updated_at, subject_type, subject_id, permissions, file_id) VALUES (?, ?, 'anonymous', NULL, X'01', ?)`, now, now, music.ID)
+	require.NoError(t, err)
+
+	taskStmt, err := tx.PrepareContext(ctx, `INSERT INTO tasks (created_at, updated_at, type, status, public_state, private_state, correlation_id, hidden, user_tasks) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`)
+	require.NoError(t, err)
+	for i := 0; i < numTasks; i++ {
+		st := enttask.StatusCompleted
+		if i%50 == 0 {
+			st = enttask.StatusError
+		}
+		var cid any = uuid.Must(uuid.NewV4()).String()
+		if i%100 == 0 {
+			cid = nil // simulate legacy NULL correlation_id
+		}
+		_, err = taskStmt.ExecContext(ctx, now, now, "media_meta", string(st), `{"retry_count":0}`, `{"entity_id":1}`, cid, u.ID)
+		require.NoError(t, err)
+	}
+	require.NoError(t, taskStmt.Close())
+
+	evStmt, err := tx.PrepareContext(ctx, `INSERT INTO activity_events (created_at, updated_at, type, actor_id, ip, cid, file_id, extra) VALUES (?, ?, 1, ?, '127.0.0.1', 'cid', ?, '{"ok":true}')`)
+	require.NoError(t, err)
+	for i := 0; i < numEvents; i++ {
+		_, err = evStmt.ExecContext(ctx, now, now, u.ID, music.ID)
+		require.NoError(t, err)
+	}
+	require.NoError(t, evStmt.Close())
+	require.NoError(t, tx.Commit())
+
+	require.NoError(t, client.Close())
+	return dbPath, seqHigh
+}
+
+// Full integration test against a real PostgreSQL instance (e.g. PG 18) using
+// a dedicated non-superuser role and normal constraint enforcement.
+// Enable by setting CLOUDREVE_TEST_PG_URL to a clean database owned by a non-superuser role.
+func TestPostgres18MigrationEndToEnd(t *testing.T) {
+	pgURL := os.Getenv("CLOUDREVE_TEST_PG_URL")
+	if pgURL == "" {
+		t.Skip("CLOUDREVE_TEST_PG_URL not set; skipping live PostgreSQL integration test")
+	}
+
+	numTasks := 50000
+	numEvents := 50000
+	numFiles := 2000
+	if os.Getenv("CLOUDREVE_MIGRATE_LARGE") == "1" {
+		numTasks = 200000
+		numEvents = 250000
+		numFiles = 5000
+	}
+
+	ctx := context.Background()
+	sqPath, seqHigh := buildSyntheticSQLiteDB(t, numTasks, numEvents, numFiles)
+
+	// Confirm the target role is NOT a superuser.
+	pgDB, err := sql.Open("postgres", pgURL)
+	require.NoError(t, err)
+	defer pgDB.Close()
+	var isSuper bool
+	var pgVersion string
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&isSuper))
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SHOW server_version`).Scan(&pgVersion))
+	require.False(t, isSuper, "integration test must run with a non-superuser PostgreSQL role")
+	t.Logf("target PostgreSQL version=%s rolsuper=%v", pgVersion, isSuper)
+
+	// 1. Dry-run validates everything and rolls back.
+	startDry := time.Now()
+	dryRep, err := Run(ctx, Options{
+		SQLitePath:  sqPath,
+		PostgresURL: pgURL,
+		DryRun:      true,
+	})
+	require.NoError(t, err)
+	require.False(t, dryRep.Committed)
+	t.Logf("dry-run (%d tasks, %d events, %d files) completed in %v", numTasks, numEvents, numFiles, time.Since(startDry))
+
+	var afterDry int64
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&afterDry))
+	require.EqualValues(t, 0, afterDry, "dry-run must leave target tables empty")
+
+	// 2. Real migration commits with full FK/unique constraint enforcement.
+	start := time.Now()
+	rep, err := Run(ctx, Options{
+		SQLitePath:  sqPath,
+		PostgresURL: pgURL,
+	})
+	require.NoError(t, err)
+	require.True(t, rep.Committed)
+	t.Logf("real migration (%d tasks, %d events, %d files) committed in %v (users.storage=%d, entities.size=%d, files.size=%d)",
+		numTasks, numEvents, numFiles, time.Since(start),
+		rep.TargetUserStorage, rep.TargetEntityBytes, rep.TargetFileBytes)
+
+	// 3. Re-running against non-empty target must refuse cleanly.
+	_, err = Run(ctx, Options{SQLitePath: sqPath, PostgresURL: pgURL})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not empty")
+
+	// 4. Verify soft-deleted row preserved.
+	var softDeletedVal string
+	var deletedAt sql.NullTime
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT value, deleted_at FROM settings WHERE name = 'soft_deleted_key'`).Scan(&softDeletedVal, &deletedAt))
+	require.Equal(t, "keep-me", softDeletedVal)
+	require.True(t, deletedAt.Valid)
+
+	// 5. Verify sqlite_sequence high-water mark preserved (next inserted user ID > seqHigh, never reusing deleted ID 500!).
+	var newUserID int64
+	var grpID int64
+	require.NoError(t, pgDB.QueryRowContext(ctx, `SELECT id FROM groups LIMIT 1`).Scan(&grpID))
+	require.NoError(t, pgDB.QueryRowContext(ctx, `INSERT INTO users (created_at, updated_at, email, nick, group_users, status, storage, credits, dl_traffic, stream_traffic, vault_folder) VALUES (now(), now(), 'after@example.com', 'After', $1, 'active', 0, 0, -1, -1, 0) RETURNING id`, grpID).Scan(&newUserID))
+	require.Greater(t, newUserID, seqHigh, "PostgreSQL sequence must exceed deleted SQLite high-water mark")
+	t.Logf("post-migration user insert got id=%d (sqlite_sequence high-water mark was %d)", newUserID, seqHigh)
+
+	// 6. Verify Ent client can query migrated rows normally (bitsets, JSON, UUIDs, self-ref parent edge).
+	pgDrv, err := entsql.Open(dialect.Postgres, pgURL)
+	require.NoError(t, err)
+	defer pgDrv.Close()
+	pgEnt := ent.NewClient(ent.Driver(pgDrv))
+	uCount, err := pgEnt.User.Query().Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, uCount)
+	tCount, err := pgEnt.Task.Query().Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, numTasks, tCount)
+}
