@@ -243,6 +243,7 @@ const Uploader = () => {
           speedTrackerRef.current.reset();
           batchIdRef.current += 1;
         }
+        speedTrackerRef.current.markStarted(Date.now());
         if (startingFresh) {
           archivedStatsRef.current = emptyArchivedStats();
         }
@@ -475,6 +476,7 @@ const Uploader = () => {
       summaryDismissedRef.current = false;
       prevSettledRef.current = false;
       speedTrackerRef.current.reset();
+      speedTrackerRef.current.markStarted(Date.now());
       batchIdRef.current += 1;
       publishStatsRef.current();
     }
@@ -496,6 +498,7 @@ const Uploader = () => {
         open={showBanner}
         onOpenTaskList={() => dispatch(openUploadTaskList())}
         onDismissSummary={handleDismissSummary}
+        onRetryFailed={handleRetryFailed}
       />
       <TaskList
         progress={totalProgress}

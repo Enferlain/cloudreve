@@ -372,6 +372,14 @@ export class UploadSpeedTracker {
     this.peakSpeed = 0;
   }
 
+  public markStarted(nowMs: number): void {
+    if (this.startMs === null) {
+      this.startMs = nowMs;
+      this.lastSampleMs = nowMs;
+      this.endMs = null;
+    }
+  }
+
   public sample(
     nowMs: number,
     networkBytes: number,
@@ -403,7 +411,10 @@ export class UploadSpeedTracker {
 
     const effectiveEndMs = this.endMs ?? nowMs;
     const elapsedSeconds = Math.max(0, (effectiveEndMs - this.startMs) / 1000);
-    const averageSpeed = safeBytes > 0 && elapsedSeconds > 0 ? Math.round(safeBytes / elapsedSeconds) : 0;
+    const averageSpeed =
+      safeBytes > 0 && elapsedSeconds > 0
+        ? Math.round(safeBytes / Math.max(0.05, elapsedSeconds))
+        : 0;
 
     if (!isTransferring) {
       this.lastSampleMs = nowMs;

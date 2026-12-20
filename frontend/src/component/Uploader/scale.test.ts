@@ -178,6 +178,13 @@ describe("upload phases, deduplication, speed & ETA", () => {
     expect(settled.elapsedSeconds).toBe(2);
     expect(settled.peakSpeed).toBe(2_000_000);
     expect(tracker.sample(9000, 2_000_000, false, 0, true).elapsedSeconds).toBe(2);
+
+    // Fast sub-second batch that completes between 1s ticks still reports average speed.
+    tracker.reset();
+    tracker.markStarted(1000);
+    const fastSettled = tracker.sample(1250, 2_000_000, false, 0, true);
+    expect(fastSettled.elapsedSeconds).toBeCloseTo(0.25);
+    expect(fastSettled.averageSpeed).toBe(8_000_000);
   });
 
   it("compacts finished and canceled tasks while preserving exact aggregate totals and unresolved tasks", () => {

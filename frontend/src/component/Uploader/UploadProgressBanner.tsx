@@ -29,6 +29,7 @@ export interface UploadProgressBannerProps {
   open: boolean;
   onOpenTaskList: () => void;
   onDismissSummary: () => void;
+  onRetryFailed?: () => void;
 }
 
 export default function UploadProgressBanner({
@@ -36,6 +37,7 @@ export default function UploadProgressBanner({
   open,
   onOpenTaskList,
   onDismissSummary,
+  onRetryFailed,
 }: UploadProgressBannerProps) {
   const { t } = useTranslation("application", { keyPrefix: "uploader" });
   const theme = useTheme();
@@ -62,6 +64,8 @@ export default function UploadProgressBanner({
   const rapidUploadedSize = progress.rapidUploadedSize ?? 0;
   const rapidUploadedFiles = progress.rapidUploadedFiles ?? 0;
   const networkSpeed = progress.networkSpeed ?? 0;
+  const averageSpeed = progress.averageSpeed ?? 0;
+  const elapsedSeconds = progress.elapsedSeconds ?? 0;
   const etaSeconds = progress.etaSeconds ?? null;
   const batchSettled = !!progress.batchSettled;
   const isEnumerating = phase === "enumerating";
@@ -123,6 +127,36 @@ export default function UploadProgressBanner({
   const allDedupSoFar =
     rapidUploadedFiles > 0 && (progress.networkBytes ?? 0) === 0 && (phase === "completed" || phase === "finalizing");
 
+  const formatElapsedShort = (sec: number): string => {
+    if (!Number.isFinite(sec) || sec < 1) {
+      return "< 1s";
+    }
+    const total = Math.round(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${h}h ${String(m).padStart(2, "0")}m`;
+    }
+    if (m > 0) {
+      return `${m}m ${String(s).padStart(2, "0")}s`;
+    }
+    return `${s}s`;
+  };
+
+  const settledMetaText = (() => {
+    const parts: string[] = [];
+    if (elapsedSeconds > 0 || batchSettled) {
+      parts.push(formatElapsedShort(elapsedSeconds));
+    }
+    if (averageSpeed > 0) {
+      parts.push(`${sizeToString(averageSpeed)}/s`);
+    } else if (allDedupSoFar) {
+      parts.push(t("deduplicatedInstant"));
+    }
+    return parts.join(" · ");
+  })();
+
   const surfaceBg =
     theme.palette.mode === "dark" ? theme.palette.background.paper : theme.palette.background.paper;
   const trackBg = theme.palette.mode === "dark" ? "rgba(255,255,255,0.12)" : theme.palette.grey[200];
@@ -143,7 +177,7 @@ export default function UploadProgressBanner({
         px: 2,
         py: 1.5,
         border: `1px solid ${theme.palette.divider}`,
-        borderRadius: 2.5,
+        borderRadius: "12px",
         cursor: "pointer",
         zIndex: theme.zIndex.modal - 10,
         backgroundColor: surfaceBg,
@@ -278,28 +312,17 @@ export default function UploadProgressBanner({
                 count: finishedFiles.toLocaleString(),
                 size: sizeToString(progress.succeededSize ?? progress.totalSize),
               })}
-              {allDedupSoFar ? ` · ${t("deduplicatedInstant")}` : ""}
             </Typography>
-            <Button
-              size="small"
-              variant="text"
-              color="inherit"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenTaskList();
-              }}
-              sx={{
-                p: 0,
-                minWidth: 0,
-                fontSize: "0.75rem",
-                fontWeight: 500,
-                textTransform: "none",
-                color: "text.secondary",
-                "&:hover": { color: "text.primary", backgroundColor: "transparent" },
-              }}
-            >
-              {t("viewDetails")}
-            </Button>
+            {settledMetaText && (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                noWrap
+                sx={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}
+              >
+                {settledMetaText}
+              </Typography>
+            )}
           </Stack>
         ) : (
           <Stack spacing={0.35}>
@@ -317,7 +340,11 @@ export default function UploadProgressBanner({
               </Typography>
             </Stack>
 
-            {(networkSpeed > 0 && phase === "transferring") || allDedupSoFar || rapidUploadedSize > 0 || batchSettled ? (
+            {((networkSpeed > 0 && phase === "transferring") ||
+              allDedupSoFar ||
+              rapidUploadedSize > 0 ||
+              canceledFiles > 0 ||
+              (batchSettled && failedFiles > 0 && !!onRetryFailed)) && (
               <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
                 <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
                   {networkSpeed > 0 && phase === "transferring"
@@ -328,28 +355,29 @@ export default function UploadProgressBanner({
                         ? t("deduplicatedSummary", { size: sizeToString(rapidUploadedSize) })
                         : canceledFiles > 0
                           ? t("canceledCount", { count: canceledFiles.toLocaleString() })
-                          : ""}
+                          : batchSettled
+                            ? settledMetaText
+                            : ""}
                 </Typography>
-                {batchSettled ? (
+                {batchSettled && failedFiles > 0 && onRetryFailed ? (
                   <Button
                     size="small"
                     variant="text"
-                    color="inherit"
+                    color="warning"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenTaskList();
+                      onRetryFailed();
                     }}
                     sx={{
                       p: 0,
                       minWidth: 0,
                       fontSize: "0.75rem",
-                      fontWeight: 500,
+                      fontWeight: 600,
                       textTransform: "none",
-                      color: "text.secondary",
-                      "&:hover": { color: "text.primary", backgroundColor: "transparent" },
+                      "&:hover": { backgroundColor: "transparent", textDecoration: "underline" },
                     }}
                   >
-                    {t("viewDetails")}
+                    {t("retryFailedTasks")}
                   </Button>
                 ) : (
                   etaText && (
@@ -359,7 +387,7 @@ export default function UploadProgressBanner({
                   )
                 )}
               </Stack>
-            ) : null}
+            )}
           </Stack>
         )}
       </Stack>

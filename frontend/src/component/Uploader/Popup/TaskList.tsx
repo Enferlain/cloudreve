@@ -9,9 +9,9 @@ import {
   Box,
   Button,
   Dialog,
-  Divider,
   IconButton,
   LinearProgress,
+  Paper,
   Slide,
   SlideProps,
   Stack,
@@ -22,7 +22,7 @@ import {
 import { useTheme } from "@mui/material/styles";
 import useMediaQuery from "@mui/material/useMediaQuery";
 import dayjs from "dayjs";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Virtuoso } from "react-virtuoso";
 import { defaultPath } from "../../../hooks/useNavigation.tsx";
@@ -50,40 +50,19 @@ const Transition = React.forwardRef(function Transition(props: SlideProps, ref) 
   return <Slide direction="up" ref={ref} {...props} />;
 });
 
-const StyledDialog = styled(Dialog)(({ fullScreen, theme }) => ({
-  // Non-modal docked panel on desktop: clicks outside pass straight through
-  // to the app without dimming the screen.
-  ...(fullScreen
-    ? {
-        margin: 0,
-        position: "fixed",
-        inset: "-1!important",
-      }
-    : {
-        pointerEvents: "none",
-        top: "auto!important",
-        left: "auto!important",
-      }),
-  "& .MuiDialog-container": {
-    alignItems: "flex-end",
-    justifyContent: "flex-end",
-    ...(fullScreen ? {} : { pointerEvents: "none" }),
-  },
+const StyledDialog = styled(Dialog)(({ theme }) => ({
+  margin: 0,
+  position: "fixed",
+  inset: "-1!important",
   "& .MuiDialog-paper": {
-    pointerEvents: "auto",
     border: `1px solid ${theme.palette.divider}`,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
-    ...(fullScreen
-      ? { width: "100%", height: "100%", margin: 0, borderRadius: 0 }
-      : {
-          width: 500,
-          maxWidth: "calc(100vw - 32px)",
-          maxHeight: "calc(100vh - 48px)",
-          margin: 24,
-          borderRadius: 12,
-        }),
+    width: "100%",
+    height: "100%",
+    margin: 0,
+    borderRadius: 0,
   },
 }));
 
@@ -225,10 +204,10 @@ export default function TaskList({
       case "completed":
         return t("allFilesUploadedSuccessfully");
       case "paused":
-      case "completed_with_errors":
-        return t("filesRequireAttention", {
-          count: Math.max(issueFiles, stats.canceledFiles).toLocaleString(),
-        });
+      case "completed_with_errors": {
+        const attentionCount = Math.max(issueFiles, stats.canceledFiles);
+        return t("filesRequireAttention", { count: attentionCount });
+      }
       default:
         return "";
     }
@@ -298,9 +277,52 @@ export default function TaskList({
 
   const activeFilterFn = filters[filter] ?? filters.default;
 
+  // Avoid showing an empty "No upload task." list when a prior session left
+  // the Failed filter selected and the current batch has zero failed/interrupted files.
+  useEffect(() => {
+    if (filter === "failed" && issueFiles === 0 && stats.totalFiles > 0) {
+      setFilter("default");
+    }
+  }, [filter, issueFiles, stats.totalFiles]);
+
   const list = useMemo(() => {
-    const currentList =
-      filter === "default" && sorter === "default" ? taskList : taskList.filter(activeFilterFn).sort(sorters[sorter]);
+    const hasIssuesOrCanceled = stats.failedFiles > 0 || stats.resumableFiles > 0 || stats.canceledFiles > 0;
+    let currentList: Base[];
+    if (filter === "default" && sorter === "default" && !hasIssuesOrCanceled) {
+      currentList = taskList;
+    } else {
+      const filtered = filter === "default" ? taskList : taskList.filter(activeFilterFn);
+      if (hasIssuesOrCanceled) {
+        // O(n) severity-first bucketing: failed -> interrupted -> canceled -> active -> finished,
+        // preserving oldest/newest order within each bucket without O(n log n) sorting.
+        const failed: Base[] = [];
+        const resumable: Base[] = [];
+        const canceled: Base[] = [];
+        const active: Base[] = [];
+        const finished: Base[] = [];
+        const reverse = sorter === "reverse";
+        const start = reverse ? filtered.length - 1 : 0;
+        const end = reverse ? -1 : filtered.length;
+        const step = reverse ? -1 : 1;
+        for (let i = start; i !== end; i += step) {
+          const u = filtered[i];
+          if (u.status === Status.error) {
+            failed.push(u);
+          } else if (u.status === Status.resumable) {
+            resumable.push(u);
+          } else if (u.status === Status.canceled) {
+            canceled.push(u);
+          } else if (u.status === Status.finished) {
+            finished.push(u);
+          } else {
+            active.push(u);
+          }
+        }
+        currentList = failed.concat(resumable, canceled, active, finished);
+      } else {
+        currentList = [...filtered].sort(sorters[sorter]);
+      }
+    }
     if (currentList.length === 0) {
       return (
         <Box sx={{ py: 4, px: 2 }}>
@@ -371,6 +393,9 @@ export default function TaskList({
     sorter,
     refreshList,
     stats.archivedFiles,
+    stats.failedFiles,
+    stats.resumableFiles,
+    stats.canceledFiles,
     theme.palette.divider,
     theme.palette.background.default,
   ]);
@@ -386,37 +411,9 @@ export default function TaskList({
     setFilter(v);
   };
 
-  return (
+  const panelContent = (
     <>
-      <MoreActions
-        onClose={handleActionClose}
-        uploadManager={uploadManager}
-        anchorEl={anchorEl}
-        useAvgSpeed={useAvgSpeed}
-        setUseAvgSpeed={(v) => {
-          SessionManager.set(UserSettings.UseAvgSpeed, v);
-          setUseAvgSpeed(v);
-        }}
-        filter={filter}
-        sorter={sorter}
-        setFilter={handleSetFilter}
-        setSorter={(v) => {
-          SessionManager.set(UserSettings.TaskSorter, v);
-          setSorter(v);
-        }}
-        retryFailed={onRetryFailed}
-        cleanFinished={onCleanFinished}
-      />
-      <StyledDialog
-        fullScreen={fullScreen}
-        open={open}
-        onClose={close}
-        TransitionComponent={Transition}
-        disableEnforceFocus={!fullScreen}
-        hideBackdrop={!fullScreen}
-        disableScrollLock={!fullScreen}
-      >
-        {/* Section 1: Header Bar */}
+      {/* Section 1: Header Bar */}
         <Stack
           direction="row"
           spacing={1}
@@ -636,73 +633,104 @@ export default function TaskList({
               </Box>
             )}
 
-            {/* Completion Transfer Breakdown (Image 5) */}
+            {/* Completion Transfer Breakdown — Option 1: Compact 4-column strip */}
             {stats.batchSettled && !isEnumerating && (
-              <>
-                <Divider />
+              <Box
+                sx={{
+                  px: 1.5,
+                  py: 1.25,
+                  borderRadius: 2,
+                  backgroundColor: insetCardBg,
+                }}
+              >
                 <Box
                   sx={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                    gap: 1.5,
+                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                    gap: 1,
+                    textAlign: "center",
                   }}
                 >
-                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }}>
-                    <ClockFilled sx={{ fontSize: 18, color: "text.secondary", flexShrink: 0 }} />
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.2 }}>
-                        {t("statElapsedTime")}
-                      </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }} noWrap>
-                        {elapsedText}
-                      </Typography>
-                    </Box>
+                  <Stack spacing={0.25} sx={{ alignItems: "center", minWidth: 0 }}>
+                    <ClockFilled sx={{ fontSize: 16, color: "text.secondary" }} />
+                    <Typography
+                      variant="caption"
+                      sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", color: "text.primary", lineHeight: 1.25 }}
+                      noWrap
+                    >
+                      {elapsedText}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.7rem", lineHeight: 1.2 }} noWrap>
+                      {t("statElapsedShort")}
+                    </Typography>
                   </Stack>
 
-                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }}>
-                    <SpeedOutlined sx={{ fontSize: 18, color: "text.secondary", flexShrink: 0 }} />
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.2 }}>
-                        {t("statAvgSpeed")}
-                      </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }} noWrap>
-                        {averageSpeed > 0
-                          ? `${sizeToString(averageSpeed)}/s`
-                          : allDedupSoFar
-                            ? t("deduplicatedInstant")
-                            : "—"}
-                      </Typography>
-                    </Box>
+                  <Stack spacing={0.25} sx={{ alignItems: "center", minWidth: 0 }}>
+                    <SpeedOutlined sx={{ fontSize: 16, color: "text.secondary" }} />
+                    <Typography
+                      variant="caption"
+                      sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", color: "text.primary", lineHeight: 1.25 }}
+                      noWrap
+                    >
+                      {averageSpeed > 0
+                        ? `${sizeToString(averageSpeed)}/s`
+                        : allDedupSoFar
+                          ? t("deduplicatedInstant")
+                          : "—"}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.7rem", lineHeight: 1.2 }} noWrap>
+                      {t("statAvgShort")}
+                    </Typography>
                   </Stack>
 
-                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }}>
-                    <TrendingUpRounded sx={{ fontSize: 18, color: "text.secondary", flexShrink: 0 }} />
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.2 }}>
-                        {t("statPeakSpeed")}
-                      </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }} noWrap>
-                        {effectivePeakSpeed > 0 ? `${sizeToString(effectivePeakSpeed)}/s` : "—"}
-                      </Typography>
-                    </Box>
+                  <Stack spacing={0.25} sx={{ alignItems: "center", minWidth: 0 }}>
+                    <TrendingUpRounded sx={{ fontSize: 16, color: "text.secondary" }} />
+                    <Typography
+                      variant="caption"
+                      sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", color: "text.primary", lineHeight: 1.25 }}
+                      noWrap
+                    >
+                      {effectivePeakSpeed > 0 ? `${sizeToString(effectivePeakSpeed)}/s` : "—"}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.7rem", lineHeight: 1.2 }} noWrap>
+                      {t("statPeakShort")}
+                    </Typography>
                   </Stack>
 
-                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", minWidth: 0 }}>
-                    <HardDriveOutlined sx={{ fontSize: 18, color: "text.secondary", flexShrink: 0 }} />
-                    <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", lineHeight: 1.2 }}>
-                        {t("statDataTransferred")}
-                      </Typography>
-                      <Typography variant="body2" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }} noWrap>
-                        {sizeToString(stats.networkBytes > 0 ? stats.networkBytes : stats.succeededSize)}
-                        {stats.rapidUploadedSize > 0
-                          ? ` (${t("deduplicatedSummary", { size: sizeToString(stats.rapidUploadedSize) })})`
-                          : ""}
-                      </Typography>
-                    </Box>
+                  <Stack spacing={0.25} sx={{ alignItems: "center", minWidth: 0 }}>
+                    <HardDriveOutlined sx={{ fontSize: 16, color: "text.secondary" }} />
+                    <Typography
+                      variant="caption"
+                      sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", color: "text.primary", lineHeight: 1.25 }}
+                      noWrap
+                    >
+                      {sizeToString(stats.networkBytes > 0 ? stats.networkBytes : stats.succeededSize)}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.7rem", lineHeight: 1.2 }} noWrap>
+                      {t("statTransferredShort")}
+                    </Typography>
                   </Stack>
                 </Box>
-              </>
+                {stats.rapidUploadedSize > 0 && (
+                  <Tooltip title={t("deduplicatedTooltip")} arrow>
+                    <Stack
+                      direction="row"
+                      spacing={0.5}
+                      sx={{
+                        alignItems: "center",
+                        justifyContent: "center",
+                        mt: 0.75,
+                        cursor: "help",
+                      }}
+                    >
+                      <Typography variant="caption" color="text.secondary" sx={{ fontSize: "0.7rem" }}>
+                        {t("deduplicatedSummary", { size: sizeToString(stats.rapidUploadedSize) })}
+                      </Typography>
+                      <InfoOutlined sx={{ fontSize: 13, color: "text.secondary" }} />
+                    </Stack>
+                  </Tooltip>
+                )}
+              </Box>
             )}
           </Stack>
         )}
@@ -759,23 +787,28 @@ export default function TaskList({
             spacing={1.5}
             sx={{
               px: 2.5,
-              py: 1.25,
+              py: 1,
               borderTop: `1px solid ${theme.palette.divider}`,
               alignItems: "center",
               justifyContent: "space-between",
               flexShrink: 0,
             }}
           >
-            <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0, flex: 1 }}>
-              <InfoOutlined sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0 }} />
-              <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.3 }}>
-                {stats.batchSettled
-                  ? stats.failedFiles > 0
-                    ? t("filesSafelyFinalized", { count: stats.finishedFiles.toLocaleString() })
-                    : t("backgroundProcessingNote")
-                  : t("uploadsContinueMinimized")}
-              </Typography>
-            </Stack>
+            <Tooltip
+              title={stats.batchSettled && stats.failedFiles === 0 ? t("backgroundProcessingNote") : ""}
+              disableHoverListener={!(stats.batchSettled && stats.failedFiles === 0)}
+            >
+              <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", minWidth: 0, flex: 1 }}>
+                <InfoOutlined sx={{ fontSize: 16, color: "text.secondary", flexShrink: 0, transform: "translateY(-1px)" }} />
+                <Typography variant="caption" color="text.secondary" noWrap>
+                  {stats.batchSettled
+                    ? stats.failedFiles > 0
+                      ? t("filesSafelyFinalized", { count: stats.finishedFiles.toLocaleString() })
+                      : t("filesFinalizedServerNote", { count: stats.finishedFiles.toLocaleString() })
+                    : t("uploadsContinueMinimized")}
+                </Typography>
+              </Stack>
+            </Tooltip>
             <Box sx={{ flexShrink: 0 }}>
               {stats.batchSettled && stats.failedFiles > 0 ? (
                 <Button
@@ -795,7 +828,7 @@ export default function TaskList({
                   onClick={onCleanFinished}
                   sx={{ textTransform: "none", fontWeight: 500, borderColor: theme.palette.divider }}
                 >
-                  {t("cleanCompleted")}
+                  {t("clearCompletedShort")}
                 </Button>
               ) : (
                 !fullScreen && (
@@ -813,7 +846,60 @@ export default function TaskList({
             </Box>
           </Stack>
         )}
-      </StyledDialog>
+    </>
+  );
+
+  return (
+    <>
+      <MoreActions
+        onClose={handleActionClose}
+        uploadManager={uploadManager}
+        anchorEl={anchorEl}
+        useAvgSpeed={useAvgSpeed}
+        setUseAvgSpeed={(v) => {
+          SessionManager.set(UserSettings.UseAvgSpeed, v);
+          setUseAvgSpeed(v);
+        }}
+        filter={filter}
+        sorter={sorter}
+        setFilter={handleSetFilter}
+        setSorter={(v) => {
+          SessionManager.set(UserSettings.TaskSorter, v);
+          setSorter(v);
+        }}
+        retryFailed={onRetryFailed}
+        cleanFinished={onCleanFinished}
+      />
+      {fullScreen ? (
+        <StyledDialog fullScreen open={open} onClose={close} TransitionComponent={Transition}>
+          {panelContent}
+        </StyledDialog>
+      ) : (
+        <Slide direction="up" in={open} mountOnEnter unmountOnExit>
+          <Paper
+            elevation={12}
+            sx={{
+              position: "fixed",
+              right: 24,
+              bottom: 24,
+              width: 500,
+              maxWidth: "calc(100vw - 32px)",
+              maxHeight: "calc(100vh - 48px)",
+              borderRadius: "12px",
+              border: `1px solid ${theme.palette.divider}`,
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              backgroundColor: theme.palette.background.paper,
+              // Sit below MUI Modals/Dialogs (1300) so Delete, Rename, New Folder,
+              // ContextMenu, and other popups open cleanly above the Upload manager.
+              zIndex: theme.zIndex.modal - 10,
+            }}
+          >
+            {panelContent}
+          </Paper>
+        </Slide>
+      )}
     </>
   );
 }
