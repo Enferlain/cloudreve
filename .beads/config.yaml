@@ -75,7 +75,5 @@ sync:
     remote: "git+https://github.com/Enferlain/cloudreve"
 repos:
     primary: "."
-    additional:
-        - "/home/imi/.beads-planning"
 export:
     auto: true
