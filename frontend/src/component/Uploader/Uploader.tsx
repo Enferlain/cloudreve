@@ -16,13 +16,12 @@ import useActionDisplayOpt from "../FileManager/ContextMenu/useActionDisplayOpt.
 import { FileManagerIndex } from "../FileManager/FileManager.tsx";
 import UploadManager, { SelectType } from "./core";
 import { UploaderError } from "./core/errors";
-import Base, { Status } from "./core/uploader/base.ts";
+import Base from "./core/uploader/base.ts";
 import { DropFileBackground } from "./DropFile.tsx";
 import PasteUploadDialog from "./PasteUploadDialog.tsx";
 import TaskList from "./Popup/TaskList.tsx";
+import { computeUploadStats } from "./stats.ts";
 
-let totalProgressCollector: NodeJS.Timeout | null = null;
-let lastProgressStart = -1;
 let _dragCounter = 0;
 
 const defaultClipboardImageName = "image.png";
@@ -32,7 +31,12 @@ const Uploader = () => {
   const dispatch = useAppDispatch();
   const { enqueueSnackbar } = useSnackbar();
   const [uploaders, setUploaders] = useState<Base[]>([]);
+  const uploadersRef = useRef<Base[]>([]);
   const [dropBgOpen, setDropBgOpen] = useState(false);
+
+  useEffect(() => {
+    uploadersRef.current = uploaders;
+  }, [uploaders]);
 
   const uploadEnabled = useRef<boolean>(false);
 
@@ -185,58 +189,31 @@ const Uploader = () => {
       ...uploaders,
       ...unfinished.filter((u) => uploaders.find((v) => v.key() === u.key()) === undefined),
     ]);
-    if (!totalProgressCollector) {
-      totalProgressCollector = setInterval(() => {
-        let totalSize = 0;
-        let processedSize = 0;
-        let total = 0;
-        let processed = 0;
 
-        setUploaders((uploaders) => {
-          uploaders.forEach((u) => {
-            if (u.id <= lastProgressStart) {
-              return;
-            }
+    const publishStats = () => {
+      const stats = computeUploadStats(uploadersRef.current);
+      dispatch(
+        setUploadProgress({
+          progress: {
+            totalSize: stats.totalSize,
+            processedSize: stats.processedSize,
+            succeededSize: stats.succeededSize,
+            totalFiles: stats.totalFiles,
+            finishedFiles: stats.finishedFiles,
+            failedFiles: stats.failedFiles,
+            canceledFiles: stats.canceledFiles,
+            resumableFiles: stats.resumableFiles,
+            activeFiles: stats.activeFiles,
+            percent: stats.percent,
+          },
+          count: stats.badgeCount,
+        }),
+      );
+    };
 
-            totalSize += u.task.size;
-            total += 1;
-
-            if (u.status === Status.finished || u.status === Status.canceled || u.status === Status.error) {
-              processedSize += u.task.size;
-              processed += 1;
-            }
-
-            if (
-              u.status === Status.added ||
-              u.status === Status.initialized ||
-              u.status === Status.queued ||
-              u.status === Status.preparing ||
-              u.status === Status.processing ||
-              u.status === Status.finishing
-            ) {
-              processedSize += u.progress ? u.progress.total.loaded : 0;
-            }
-          });
-
-          if (total > 0 && processed === total) {
-            lastProgressStart = uploaders[uploaders.length - 1].id;
-          }
-          return uploaders;
-        });
-
-        dispatch(
-          setUploadProgress({
-            progress: {
-              totalSize,
-              processedSize,
-            },
-            count: total,
-          }),
-        );
-      }, 2000);
-    }
-
+    const timer = setInterval(publishStats, 1000);
     return () => {
+      clearInterval(timer);
       if (uploadManager) {
         uploadManager.destroy();
       }

@@ -4,7 +4,7 @@ import { EncryptionCipher, PolicyType } from "../../../../api/explorer.ts";
 import CrUri from "../../../../util/uri.ts";
 import { createUploadSession, deleteUploadSession } from "../api";
 import { UploaderError } from "../errors";
-import UploadManager from "../index";
+import type UploadManager from "../index";
 import Logger from "../logger";
 import { Task } from "../types";
 import * as utils from "../utils";
@@ -180,6 +180,10 @@ export default abstract class Base {
       // Instant upload: server materialized the file from an identical
       // existing entity — nothing to transfer.
       this.logger.info("Rapid upload: identical content already exists on server");
+      this.progress = {
+        total: this.getProgressInfoItem(this.task.size, this.task.size),
+      };
+      this.subscriber.onProgress(this.progress);
       this.transit(Status.finished);
       return;
     }
@@ -202,6 +206,10 @@ export default abstract class Base {
     await this.upload();
     await this.afterUpload();
     utils.removeResumeCtx(this.task, this.logger);
+    this.progress = {
+      total: this.getProgressInfoItem(this.task.size, this.task.size),
+    };
+    this.subscriber.onProgress(this.progress);
     this.transit(Status.finished);
     this.logger.info("Upload task completed");
   };
@@ -254,6 +262,7 @@ export default abstract class Base {
 
     this.status = Status.error;
     this.error = e;
+    this.settlePromise(Status.error);
     this.subscriber.onError(e);
   }
 
@@ -277,31 +286,39 @@ export default abstract class Base {
     });
   };
 
+  private settlePromise(status: Status) {
+    if (!this.promiseId) {
+      return;
+    }
+    const promise = uploadPromisePool[this.promiseId];
+    delete uploadPromisePool[this.promiseId];
+    this.promiseId = undefined;
+    if (!promise) {
+      return;
+    }
+    if (status === Status.finished) {
+      promise.resolve(this.task);
+    } else {
+      promise.reject(this.error ?? new Error("Upload did not complete"));
+    }
+  }
+
   protected transit(status: Status) {
     this.status = status;
-    if (this.promiseId && status === Status.finished) {
-      const promise = uploadPromisePool[this.promiseId];
-      delete uploadPromisePool[this.promiseId];
-      this.promiseId = undefined;
-      if (promise) {
-        switch (status) {
-          case Status.finished:
-            promise.resolve(this.task);
-            break;
-          default:
-            promise.reject(this.error);
-            break;
-        }
-      }
+    if (status === Status.finished || status === Status.error || status === Status.canceled) {
+      this.settlePromise(status);
     }
     this.subscriber.onTransition(status);
   }
 
   public getProgressInfoItem(loaded: number, size: number, fromCache?: boolean): ProgressCompose {
+    const safeSize = Number.isFinite(size) && size > 0 ? size : 0;
+    const safeLoaded = Number.isFinite(loaded) && loaded > 0 ? Math.min(safeSize, loaded) : 0;
+    const percent = safeSize === 0 ? 100 : Math.min(100, Math.max(0, (safeLoaded / safeSize) * 100));
     return {
-      size,
-      loaded,
-      percent: (loaded / size) * 100,
+      size: safeSize,
+      loaded: safeLoaded,
+      percent,
       ...(fromCache == null ? {} : { fromCache }),
     };
   }

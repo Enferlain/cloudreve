@@ -33,6 +33,8 @@ import MoreHorizontal from "../../Icons/MoreHorizontal.tsx";
 import Add from "../../Icons/Add.tsx";
 import { ExpandMoreRounded } from "@mui/icons-material";
 import { UploadProgressTotal } from "../../../redux/globalStateSlice.ts";
+import { sizeToString } from "../../../util";
+import { computeUploadStats } from "../stats.ts";
 
 const Transition = React.forwardRef(function Transition(props: SlideProps, ref) {
   return <Slide direction="up" ref={ref} {...props} />;
@@ -151,18 +153,22 @@ export default function TaskList({
     func(e);
   };
 
+  const stats = useMemo(() => computeUploadStats(taskList), [taskList, refreshList, progress]);
+
   const progressBar = useMemo(
     () =>
-      progress && progress.totalSize > 0 ? (
-        <Fade in={progress.totalSize > 0 && !expanded}>
+      stats.totalSize > 0 ? (
+        <Fade in={stats.totalSize > 0 && !expanded}>
           <div>
             <Box
               sx={{
                 backgroundColor:
-                  theme.palette.mode === "light"
-                    ? lighten(theme.palette.primary.main, 0.8)
-                    : alpha(theme.palette.primary.main, 0.18),
-                width: (progress.processedSize / progress.totalSize) * 100 + "%",
+                  stats.failedFiles > 0
+                    ? alpha(theme.palette.warning.main, 0.25)
+                    : theme.palette.mode === "light"
+                      ? lighten(theme.palette.primary.main, 0.8)
+                      : alpha(theme.palette.primary.main, 0.18),
+                width: `${stats.percent}%`,
                 transition: "width .4s linear",
                 zIndex: -1,
                 height: "100%",
@@ -174,7 +180,7 @@ export default function TaskList({
           </div>
         </Fade>
       ) : null,
-    [progress, expanded, theme],
+    [stats, expanded, theme],
   );
 
   const list = useMemo(() => {
@@ -281,17 +287,30 @@ export default function TaskList({
                   <Dismiss fontSize={"small"} />
                 </IconButton>
               </Tooltip>
-              <Typography
-                variant="subtitle1"
-                color="inherit"
-                sx={{
-                  flex: "1",
-                  ml: 1,
-                  fontWeight: theme.typography.h6.fontWeight,
-                }}
-              >
-                {t("uploadTasks")}
-              </Typography>
+              <Box sx={{ flex: "1", ml: 1, minWidth: 0 }}>
+                <Typography
+                  variant="subtitle1"
+                  color="inherit"
+                  sx={{
+                    fontWeight: theme.typography.h6.fontWeight,
+                    lineHeight: 1.25,
+                  }}
+                >
+                  {t("uploadTasks")}
+                </Typography>
+                {stats.totalFiles > 0 && (
+                  <Typography
+                    variant="caption"
+                    color={stats.failedFiles > 0 ? "warning.main" : "text.secondary"}
+                    sx={{ display: "block", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                  >
+                    {`${stats.finishedFiles}/${stats.totalFiles - stats.canceledFiles} · ${sizeToString(stats.processedSize)} / ${sizeToString(stats.totalSize)}`}
+                    {stats.failedFiles > 0 ? ` · ${stats.failedFiles} failed` : ""}
+                    {stats.resumableFiles > 0 ? ` · ${stats.resumableFiles} interrupted` : ""}
+                    {stats.canceledFiles > 0 ? ` · ${stats.canceledFiles} canceled` : ""}
+                  </Typography>
+                )}
+              </Box>
               <Box sx={{ display: "flex", gap: 1 }}>
                 <Tooltip title={t("moreActions")}>
                   <IconButton color="inherit" onClick={stopPop(handleActionClick)}>

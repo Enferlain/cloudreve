@@ -73,6 +73,14 @@ export const CreateNewDialogType = {
 export interface UploadProgressTotal {
   processedSize: number;
   totalSize: number;
+  succeededSize?: number;
+  totalFiles?: number;
+  finishedFiles?: number;
+  failedFiles?: number;
+  canceledFiles?: number;
+  resumableFiles?: number;
+  activeFiles?: number;
+  percent?: number;
 }
 
 export interface DialogSelectOption<T = unknown> {

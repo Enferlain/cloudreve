@@ -33,7 +33,10 @@ export default abstract class Chunk extends Base {
     // Get chunks that need to be uploaded
     const chunksToUpload = this.chunks
       .map((chunk, index) => ({ chunk, index }))
-      .filter(({ chunk, index }) => this.task.chunkProgress[index].loaded < chunk.size || chunk.size === 0);
+      .filter(({ chunk, index }) => {
+        const prog = this.task.chunkProgress[index];
+        return !prog || prog.loaded < chunk.size || chunk.size === 0;
+      });
 
     if (chunksToUpload.length === 0) {
       this.logger.info("All chunks already uploaded, skipping.");
@@ -164,7 +167,7 @@ export default abstract class Chunk extends Base {
   private initBeforeUploadChunks() {
     this.chunks = utils.getChunks(this.task.blob, this.task.session?.chunk_size);
     const cachedInfo = utils.getResumeCtx(this.task, this.logger);
-    if (cachedInfo == null) {
+    if (cachedInfo == null || this.task.chunkProgress.length !== this.chunks.length) {
       this.task.chunkProgress = this.chunks.map(
         (_, index): ChunkProgress => ({
           loaded: 0,
@@ -191,9 +194,9 @@ export default abstract class Chunk extends Base {
 
   private notifyResumeProgress() {
     this.progress = {
-      total: this.getProgressInfoItem(utils.sumChunk(this.task.chunkProgress), this.task.file.size + 1),
+      total: this.getProgressInfoItem(utils.sumChunk(this.task.chunkProgress), this.task.file.size),
       chunks: this.chunks.map((chunk, index) => {
-        return this.getProgressInfoItem(this.task.chunkProgress[index].loaded, chunk.size, false);
+        return this.getProgressInfoItem(this.task.chunkProgress[index]?.loaded ?? 0, chunk.size, false);
       }),
     };
     this.subscriber.onProgress(this.progress);

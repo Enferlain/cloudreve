@@ -237,11 +237,17 @@ async function readEntriesPromise(directoryReader: FileSystemDirectoryReader): P
 
 async function readFilePromise(fileReader: FileSystemFileEntry, path: string): Promise<File | undefined> {
   try {
-    return await new Promise((resolve, _reject) => {
-      fileReader.file((file: File) => {
-        (file as File & { fsPath?: string }).fsPath = path;
-        resolve(file);
-      });
+    return await new Promise((resolve) => {
+      fileReader.file(
+        (file: File) => {
+          (file as File & { fsPath?: string }).fsPath = path;
+          resolve(file);
+        },
+        (err) => {
+          console.log(err);
+          resolve(undefined);
+        },
+      );
     });
   } catch (err) {
     console.log(err);
@@ -272,9 +278,10 @@ export async function getAllFileEntries(dataTransferItemList: DataTransferItemLi
       if (file) {
         fileEntries.push(file);
       }
+      continue;
     }
 
-    queue.push(dataTransferItemList[i].webkitGetAsEntry());
+    queue.push(fileEntry);
   }
   while (queue.length > 0) {
     const entry = queue.shift();
