@@ -108,7 +108,8 @@ export default function TaskList({
   onRetryFailed,
   onDismissSummary,
 }: TaskListProps) {
-  const { t } = useTranslation("application", { keyPrefix: "uploader" });
+  const { t, i18n } = useTranslation("application", { keyPrefix: "uploader" });
+  const locale = i18n.language || undefined;
   const theme = useTheme();
   const fullScreen = useMediaQuery(theme.breakpoints.down("md"));
   const path = useAppSelector((state) => state.fileManager[0].pure_path);
@@ -153,6 +154,13 @@ export default function TaskList({
   const isEnumerating = phase === "enumerating";
   const isFinalizing = phase === "finalizing";
   const isCompletedClean = phase === "completed";
+  const displayPercent = (() => {
+    const raw = stats.percent;
+    if (!isCompletedClean && nonCanceled > 0 && stats.finishedFiles < nonCanceled && raw >= 99.95) {
+      return "99.9%";
+    }
+    return raw === 100 || raw === 0 ? `${Math.round(raw)}%` : `${raw.toFixed(1)}%`;
+  })();
   const hasIssues = phase === "completed_with_errors" || phase === "paused" || stats.failedFiles > 0;
   const isIndeterminate = isEnumerating || (phase === "preparing" && stats.processedSize === 0);
   const allDedupSoFar =
@@ -191,13 +199,13 @@ export default function TaskList({
     switch (phase) {
       case "enumerating":
         return t("enumeratingDetail", {
-          count: (progress?.enumeratingFiles ?? 0).toLocaleString(),
+          count: (progress?.enumeratingFiles ?? 0).toLocaleString(locale),
           size: sizeToString(progress?.enumeratingBytes ?? 0),
         });
       case "preparing":
       case "transferring":
         return t("transfersInProgress", {
-          count: Math.max(stats.transferringFiles, stats.activeFiles).toLocaleString(),
+          count: Math.max(stats.transferringFiles, stats.activeFiles).toLocaleString(locale),
         });
       case "finalizing":
         return t("finalizingNote");
@@ -235,19 +243,19 @@ export default function TaskList({
 
   const formatElapsed = (sec: number): string => {
     if (!Number.isFinite(sec) || sec < 1) {
-      return "< 1s";
+      return t("elapsedLessThanSecond");
     }
     const total = Math.round(sec);
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
     if (h > 0) {
-      return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+      return t("elapsedHourMinSec", { h, m: String(m).padStart(2, "0"), s: String(s).padStart(2, "0") });
     }
     if (m > 0) {
-      return `${m}m ${String(s).padStart(2, "0")}s`;
+      return t("elapsedMinSec", { m, s: String(s).padStart(2, "0") });
     }
-    return `${s}s`;
+    return t("elapsedSec", { s });
   };
 
   const elapsedText = formatElapsed(elapsedSeconds);
@@ -264,10 +272,10 @@ export default function TaskList({
       return t("transferFinished");
     }
     if (stats.failedFiles > 0 && stats.batchSettled) {
-      return t("failedCount", { count: stats.failedFiles.toLocaleString() });
+      return t("failedCount", { count: stats.failedFiles.toLocaleString(locale) });
     }
     if (stats.resumableFiles > 0 && stats.batchSettled) {
-      return t("interruptedCount", { count: stats.resumableFiles.toLocaleString() });
+      return t("interruptedCount", { count: stats.resumableFiles.toLocaleString(locale) });
     }
     return "";
   })();
@@ -333,7 +341,7 @@ export default function TaskList({
               color="text.secondary"
               sx={{ display: "block", textAlign: "center", mt: 1 }}
             >
-              {t("archivedTasksNote", { count: stats.archivedFiles.toLocaleString() })}
+              {t("archivedTasksNote", { count: stats.archivedFiles.toLocaleString(locale) })}
             </Typography>
           )}
         </Box>
@@ -358,7 +366,7 @@ export default function TaskList({
               backgroundColor: theme.palette.background.default,
             }}
           >
-            {t("archivedTasksNote", { count: stats.archivedFiles.toLocaleString() })}
+            {t("archivedTasksNote", { count: stats.archivedFiles.toLocaleString(locale) })}
           </Typography>
         )}
         <Box sx={{ flex: fullScreen ? 1 : "none", minHeight: 0, width: "100%" }}>
@@ -396,14 +404,16 @@ export default function TaskList({
     stats.failedFiles,
     stats.resumableFiles,
     stats.canceledFiles,
+    t,
+    locale,
     theme.palette.divider,
     theme.palette.background.default,
   ]);
 
   const filterOptions = [
-    { key: "default", label: t("filterAll", { count: stats.totalFiles.toLocaleString() }) },
-    { key: "ongoing", label: t("filterActive", { count: stats.activeFiles.toLocaleString() }) },
-    { key: "failed", label: t("filterFailed", { count: issueFiles.toLocaleString() }) },
+    { key: "default", label: t("filterAll", { count: stats.totalFiles.toLocaleString(locale) }) },
+    { key: "ongoing", label: t("filterActive", { count: stats.activeFiles.toLocaleString(locale) }) },
+    { key: "failed", label: t("filterFailed", { count: issueFiles.toLocaleString(locale) }) },
   ];
 
   const handleSetFilter = (v: string) => {
@@ -450,7 +460,12 @@ export default function TaskList({
               </Tooltip>
             )}
             <Tooltip title={stats.batchSettled ? t("dismissSummary") : t("hideTaskList")}>
-              <IconButton size="small" color="inherit" aria-label="Close" onClick={handleCloseButton}>
+              <IconButton
+                size="small"
+                color="inherit"
+                aria-label={stats.batchSettled ? t("dismissSummary") : t("hideTaskList")}
+                onClick={handleCloseButton}
+              >
                 <Dismiss fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -494,9 +509,7 @@ export default function TaskList({
                     flexShrink: 0,
                   }}
                 >
-                  {stats.percent === 100 || stats.percent === 0
-                    ? `${Math.round(stats.percent)}%`
-                    : `${stats.percent.toFixed(1)}%`}
+                  {displayPercent}
                 </Typography>
               )}
             </Stack>
@@ -591,10 +604,10 @@ export default function TaskList({
                     sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.3 }}
                   >
                     <Box component="span" sx={{ color: "success.main" }}>
-                      {stats.finishedFiles.toLocaleString()}
+                      {stats.finishedFiles.toLocaleString(locale)}
                     </Box>
                     <Box component="span" sx={{ color: "text.secondary", fontWeight: 400, fontSize: "0.8rem" }}>
-                      {` / ${nonCanceled.toLocaleString()}`}
+                      {` / ${nonCanceled.toLocaleString(locale)}`}
                     </Box>
                   </Typography>
                 </Box>
@@ -606,7 +619,7 @@ export default function TaskList({
                     variant="subtitle1"
                     sx={{ fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.3 }}
                   >
-                    {remainingFiles.toLocaleString()}
+                    {remainingFiles.toLocaleString(locale)}
                   </Typography>
                 </Box>
                 <Box>
@@ -622,11 +635,11 @@ export default function TaskList({
                       color: stats.failedFiles > 0 ? "warning.main" : "text.primary",
                     }}
                   >
-                    {stats.failedFiles.toLocaleString()}
+                    {stats.failedFiles.toLocaleString(locale)}
                   </Typography>
                   {stats.canceledFiles > 0 && (
                     <Typography variant="caption" color="text.secondary" sx={{ display: "block", fontSize: "0.68rem" }}>
-                      {t("canceledCount", { count: stats.canceledFiles.toLocaleString() })}
+                      {t("canceledCount", { count: stats.canceledFiles.toLocaleString(locale) })}
                     </Typography>
                   )}
                 </Box>
@@ -803,8 +816,8 @@ export default function TaskList({
                 <Typography variant="caption" color="text.secondary" noWrap>
                   {stats.batchSettled
                     ? stats.failedFiles > 0
-                      ? t("filesSafelyFinalized", { count: stats.finishedFiles.toLocaleString() })
-                      : t("filesFinalizedServerNote", { count: stats.finishedFiles.toLocaleString() })
+                      ? t("filesSafelyFinalized", { count: stats.finishedFiles.toLocaleString(locale) })
+                      : t("filesFinalizedServerNote", { count: stats.finishedFiles.toLocaleString(locale) })
                     : t("uploadsContinueMinimized")}
                 </Typography>
               </Stack>

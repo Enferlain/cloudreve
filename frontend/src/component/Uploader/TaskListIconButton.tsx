@@ -8,7 +8,8 @@ import UploadFilled from "../Icons/UploadFilled.tsx";
 
 export const TaskListIconButton = () => {
   const dispatch = useAppDispatch();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = i18n.language || undefined;
   const queued = useAppSelector((state) => state.globalState.uploadTaskCount ?? 0);
   const progress = useAppSelector((state) => state.globalState.uploadProgress);
 
@@ -39,14 +40,17 @@ export const TaskListIconButton = () => {
     if (isEnumerating) {
       tooltipLines.push(
         t("uploader.enumeratingDetail", {
-          count: (progress.enumeratingFiles ?? 0).toLocaleString(),
+          count: (progress.enumeratingFiles ?? 0).toLocaleString(locale),
           size: sizeToString(progress.enumeratingBytes ?? 0),
         }),
       );
     } else {
       const nonCanceled = Math.max(0, (progress.totalFiles ?? 0) - (progress.canceledFiles ?? 0));
+      const finished = progress.finishedFiles ?? 0;
+      const displayPct =
+        phase !== "completed" && nonCanceled > 0 && finished < nonCanceled && percent >= 99.95 ? 99.9 : percent;
       tooltipLines.push(
-        `${percent.toFixed(1)}% · ${progress.finishedFiles ?? 0}/${nonCanceled} · ${sizeToString(progress.processedSize)} / ${sizeToString(progress.totalSize)}`,
+        `${displayPct.toFixed(1)}% · ${finished.toLocaleString(locale)}/${nonCanceled.toLocaleString(locale)} · ${sizeToString(progress.processedSize)} / ${sizeToString(progress.totalSize)}`,
       );
       if ((progress.networkSpeed ?? 0) > 0 && phase === "transferring") {
         tooltipLines.push(`${sizeToString(progress.networkSpeed ?? 0)}/s`);

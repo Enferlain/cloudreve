@@ -130,6 +130,14 @@ describe("computeUploadStats", () => {
     expect(stats.allFinished).toBe(true);
     expect(stats.badgeCount).toBe(0);
     expect(empty.getProgressInfoItem(0, 0).percent).toBe(100);
+
+    // Partial zero-byte batch must reflect file completion fraction (not 0%).
+    const emptyDone = makeUploader("a.txt", 0, Status.finished);
+    const emptyFailed = makeUploader("b.txt", 0, Status.error);
+    const partialEmpty = computeUploadStats([emptyDone, emptyFailed]);
+    expect(partialEmpty.percent).toBeCloseTo(50);
+    expect(partialEmpty.allFinished).toBe(false);
+    expect(partialEmpty.phase).toBe("completed_with_errors");
   });
 
   it("accurately aggregates large directory uploads (1,000 mixed files)", () => {

@@ -878,7 +878,12 @@
     "filesFinalizedServerNote": "{{count}} files finalized · Metadata runs on server",
     "clearCompletedShort": "Clear completed",
     "minimizePanel": "Minimize",
-    "expandDetails": "Expand details"
+    "expandDetails": "Expand details",
+    "elapsedLessThanSecond": "< 1s",
+    "elapsedSec": "{{s}}s",
+    "elapsedMinSec": "{{m}}m {{s}}s",
+    "elapsedHourMin": "{{h}}h {{m}}m",
+    "elapsedHourMinSec": "{{h}}h {{m}}m {{s}}s"
   },
   "vault": {
     "title": "Private space",

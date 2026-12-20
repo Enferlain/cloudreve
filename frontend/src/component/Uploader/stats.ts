@@ -292,8 +292,8 @@ export function computeUploadStats(
   const nonCanceled = totalFiles - canceledFiles;
   const percent =
     totalSize === 0
-      ? nonCanceled > 0 && finishedFiles === nonCanceled
-        ? 100
+      ? nonCanceled > 0
+        ? Math.min(100, Math.max(0, (finishedFiles / nonCanceled) * 100))
         : 0
       : Math.min(100, Math.max(0, (processedSize / totalSize) * 100));
 

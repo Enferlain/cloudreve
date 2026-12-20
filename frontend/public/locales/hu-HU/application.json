@@ -205,7 +205,7 @@
     "aclPerm_delete": "Törlés",
     "quality": "Minőség",
     "audioTrack": "Hang",
-    "auto": "Auto",
+    "auto": "Automatikus",
     "default": "Alapértelmezett",
     "shareWithMeEmpty": "Nem találhatók megosztott fájlok",
     "shareWithMeEmptyDes": "A veled vagy a felhasználói csoportjaiddal megosztott mappák automatikusan megjelennek itt. Más megosztási hivatkozásának megtekintésekor parancsikont is menthetsz.",
@@ -878,7 +878,12 @@
     "filesFinalizedServerNote": "{{count}} fájl véglegesítve · Metaadat-feldolgozás a szerveren",
     "clearCompletedShort": "Készek törlése",
     "minimizePanel": "Minimalizálás",
-    "expandDetails": "Részletek kinyitása"
+    "expandDetails": "Részletek kinyitása",
+    "elapsedLessThanSecond": "< 1 mp",
+    "elapsedSec": "{{s}} mp",
+    "elapsedMinSec": "{{m}} p {{s}} mp",
+    "elapsedHourMin": "{{h}} ó {{m}} p",
+    "elapsedHourMinSec": "{{h}} ó {{m}} p {{s}} mp"
   },
   "vault": {
     "title": "Privát tár",

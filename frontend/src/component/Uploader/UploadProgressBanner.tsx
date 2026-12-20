@@ -39,7 +39,8 @@ export default function UploadProgressBanner({
   onDismissSummary,
   onRetryFailed,
 }: UploadProgressBannerProps) {
-  const { t } = useTranslation("application", { keyPrefix: "uploader" });
+  const { t, i18n } = useTranslation("application", { keyPrefix: "uploader" });
+  const locale = i18n.language || undefined;
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
 
@@ -70,6 +71,10 @@ export default function UploadProgressBanner({
   const batchSettled = !!progress.batchSettled;
   const isEnumerating = phase === "enumerating";
   const isCompletedClean = phase === "completed";
+  const displayPercent =
+    !isCompletedClean && nonCanceled > 0 && finishedFiles < nonCanceled && Math.round(percent) >= 100
+      ? 99
+      : Math.round(percent);
   const hasIssues = phase === "completed_with_errors" || phase === "paused" || failedFiles > 0;
   const isIndeterminate = isEnumerating || (phase === "preparing" && progress.processedSize === 0);
 
@@ -129,19 +134,19 @@ export default function UploadProgressBanner({
 
   const formatElapsedShort = (sec: number): string => {
     if (!Number.isFinite(sec) || sec < 1) {
-      return "< 1s";
+      return t("elapsedLessThanSecond");
     }
     const total = Math.round(sec);
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
     const s = total % 60;
     if (h > 0) {
-      return `${h}h ${String(m).padStart(2, "0")}m`;
+      return t("elapsedHourMin", { h, m: String(m).padStart(2, "0") });
     }
     if (m > 0) {
-      return `${m}m ${String(s).padStart(2, "0")}s`;
+      return t("elapsedMinSec", { m, s: String(s).padStart(2, "0") });
     }
-    return `${s}s`;
+    return t("elapsedSec", { s });
   };
 
   const settledMetaText = (() => {
@@ -214,7 +219,7 @@ export default function UploadProgressBanner({
                 color: hasIssues ? "warning.main" : "text.primary",
               }}
             >
-              {`${Math.round(percent)}%`}
+              {`${displayPercent}%`}
             </Typography>
           )}
           <Stack direction="row" spacing={0.25} sx={{ alignItems: "center", flexShrink: 0 }}>
@@ -301,7 +306,7 @@ export default function UploadProgressBanner({
         {isEnumerating ? (
           <Typography variant="caption" color="text.secondary" noWrap>
             {t("enumeratingDetail", {
-              count: (progress.enumeratingFiles ?? 0).toLocaleString(),
+              count: (progress.enumeratingFiles ?? 0).toLocaleString(locale),
               size: sizeToString(progress.enumeratingBytes ?? 0),
             })}
           </Typography>
@@ -309,7 +314,7 @@ export default function UploadProgressBanner({
           <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
             <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
               {t("filesUploadedCompact", {
-                count: finishedFiles.toLocaleString(),
+                count: finishedFiles.toLocaleString(locale),
                 size: sizeToString(progress.succeededSize ?? progress.totalSize),
               })}
             </Typography>
@@ -329,11 +334,11 @@ export default function UploadProgressBanner({
             <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
               <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
                 {t("filesOfTotal", {
-                  finished: finishedFiles.toLocaleString(),
-                  total: nonCanceled.toLocaleString(),
+                  finished: finishedFiles.toLocaleString(locale),
+                  total: nonCanceled.toLocaleString(locale),
                 })}
-                {failedFiles > 0 ? ` · ${t("failedCount", { count: failedFiles.toLocaleString() })}` : ""}
-                {resumableFiles > 0 ? ` · ${t("interruptedCount", { count: resumableFiles.toLocaleString() })}` : ""}
+                {failedFiles > 0 ? ` · ${t("failedCount", { count: failedFiles.toLocaleString(locale) })}` : ""}
+                {resumableFiles > 0 ? ` · ${t("interruptedCount", { count: resumableFiles.toLocaleString(locale) })}` : ""}
               </Typography>
               <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
                 {`${sizeToString(progress.processedSize)} / ${sizeToString(progress.totalSize)}`}
@@ -354,7 +359,7 @@ export default function UploadProgressBanner({
                       : rapidUploadedSize > 0
                         ? t("deduplicatedSummary", { size: sizeToString(rapidUploadedSize) })
                         : canceledFiles > 0
-                          ? t("canceledCount", { count: canceledFiles.toLocaleString() })
+                          ? t("canceledCount", { count: canceledFiles.toLocaleString(locale) })
                           : batchSettled
                             ? settledMetaText
                             : ""}

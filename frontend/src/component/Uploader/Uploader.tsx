@@ -38,7 +38,7 @@ let _dragCounter = 0;
 const defaultClipboardImageName = "image.png";
 
 const Uploader = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const dispatch = useAppDispatch();
   const { enqueueSnackbar } = useSnackbar();
   const [uploaders, setUploaders] = useState<Base[]>([]);
@@ -92,17 +92,18 @@ const Uploader = () => {
       const nonCanceled = Math.max(0, stats.totalFiles - stats.canceledFiles);
       const hasIssues = stats.phase !== "completed";
       const title = hasIssues ? t("uploader.phaseCompletedWithErrors") : t("uploader.phaseCompleted");
+      const locale = i18n.language || undefined;
       const body = hasIssues
         ? t("uploader.notificationIssuesBody", {
-            finished: stats.finishedFiles.toLocaleString(),
-            total: nonCanceled.toLocaleString(),
-            failed: stats.failedFiles.toLocaleString(),
-            interrupted: stats.resumableFiles.toLocaleString(),
-            canceled: stats.canceledFiles.toLocaleString(),
+            finished: stats.finishedFiles.toLocaleString(locale),
+            total: nonCanceled.toLocaleString(locale),
+            failed: stats.failedFiles.toLocaleString(locale),
+            interrupted: stats.resumableFiles.toLocaleString(locale),
+            canceled: stats.canceledFiles.toLocaleString(locale),
           })
         : t("uploader.notificationCompletedBody", {
-            finished: stats.finishedFiles.toLocaleString(),
-            total: nonCanceled.toLocaleString(),
+            finished: stats.finishedFiles.toLocaleString(locale),
+            total: nonCanceled.toLocaleString(locale),
             size: sizeToString(stats.succeededSize),
           });
 
@@ -116,7 +117,7 @@ const Uploader = () => {
       }
       enqueueSnackbar(`${title}: ${body}`, { variant: hasIssues ? "warning" : "success" });
     },
-    [enqueueSnackbar, t],
+    [enqueueSnackbar, t, i18n.language],
   );
 
   const publishStats = useCallback(() => {
