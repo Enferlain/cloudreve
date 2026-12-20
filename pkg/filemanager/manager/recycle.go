@@ -398,13 +398,21 @@ func (m *manager) recycleEntityBatch(ctx context.Context, force bool, entities [
 				}
 			}
 			if len(successEntities) > 0 {
-				storageReduced, err := fc.RemoveEntitiesByID(txCtx, successEntities...)
-				if err != nil {
-					_ = inventory.Rollback(tx)
-					return fmt.Errorf("failed to remove entities from DB: %w", err)
+				if force {
+					storageReduced, err := fc.RemoveEntitiesByID(txCtx, successEntities...)
+					if err != nil {
+						_ = inventory.Rollback(tx)
+						return fmt.Errorf("failed to remove entities from DB: %w", err)
+					}
+					tx.AppendStorageDiff(storageReduced)
+				} else {
+					// Defense-in-depth: never delete a row whose reference_count
+					// became > 0 concurrently during non-force recycling.
+					if err := fc.RemoveUnreferencedEntitiesByID(txCtx, successEntities...); err != nil {
+						_ = inventory.Rollback(tx)
+						return fmt.Errorf("failed to remove unreferenced entities from DB: %w", err)
+					}
 				}
-
-				tx.AppendStorageDiff(storageReduced)
 			}
 			if err := inventory.CommitWithStorageDiff(txCtx, tx, m.l, m.dep.UserClient()); err != nil {
 				return fmt.Errorf("failed to commit delete change: %w", err)

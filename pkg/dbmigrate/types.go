@@ -110,11 +110,22 @@ func convertInt64(raw any) (int64, error) {
 func convertTime(raw any) (time.Time, error) {
 	switch v := raw.(type) {
 	case time.Time:
-		return v.UTC(), nil
+		// Round to PostgreSQL timestamptz microsecond precision BEFORE load so
+		// source and target receive the exact same timestamp (avoiding glibc
+		// rint half-to-even vs Go Round half-away-from-zero discrepancies).
+		return v.UTC().Round(time.Microsecond), nil
 	case string:
-		return parseSQLiteTime(v)
+		t, err := parseSQLiteTime(v)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return t.Round(time.Microsecond), nil
 	case []byte:
-		return parseSQLiteTime(string(v))
+		t, err := parseSQLiteTime(string(v))
+		if err != nil {
+			return time.Time{}, err
+		}
+		return t.Round(time.Microsecond), nil
 	default:
 		return time.Time{}, fmt.Errorf("unexpected time source type %T", raw)
 	}

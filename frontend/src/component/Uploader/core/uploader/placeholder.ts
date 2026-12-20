@@ -9,7 +9,7 @@ export default class ResumeHint extends Chunk {
     super(task, manager);
     this.status = Status.resumable;
     this.progress = {
-      total: this.getProgressInfoItem(utils.sumChunk(this.task.chunkProgress), this.task.size + 1),
+      total: this.getProgressInfoItem(utils.sumChunk(this.task.chunkProgress), this.task.size),
     };
     this.subscriber.onProgress(this.progress);
   }

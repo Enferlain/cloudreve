@@ -91,17 +91,17 @@ func TestConvertSQLiteValueStrictness(t *testing.T) {
 }
 
 func TestNormalizeValueForChecksumCrossDB(t *testing.T) {
-	// JSON key order and whitespace normalized (matches PG jsonb vs SQLite text).
-	a, nA, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{ "b": 2, "a": 1 }`)
+	// JSON key order, whitespace, and numeric lexemes normalized (matches PG jsonb vs SQLite text).
+	a, nA, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{ "b": 1e2, "z": -0, "f": 1.50, "a": 1 }`)
 	require.NoError(t, err)
 	require.False(t, nA)
-	b, nB, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{"a":1,"b":2}`)
+	b, nB, err := normalizeValueForChecksum("users", &schema.Column{Name: "settings", Type: field.TypeJSON}, `{"a":1,"b":100,"f":1.5,"z":0}`)
 	require.NoError(t, err)
 	require.False(t, nB)
 	require.Equal(t, a, b)
 
 	// Timezone offset & sub-microsecond nanoseconds rounded to UTC microseconds (matches PG timestamptz).
-	t1, _, err := normalizeValueForChecksum("users", &schema.Column{Name: "created_at", Type: field.TypeTime}, "2026-12-20 10:30:00.123456789+01:00")
+	t1, _, err := normalizeValueForChecksum("users", &schema.Column{Name: "created_at", Type: field.TypeTime}, "2026-12-20 10:30:00.123456500+01:00")
 	require.NoError(t, err)
 	t2, _, err := normalizeValueForChecksum("users", &schema.Column{Name: "created_at", Type: field.TypeTime}, time.Date(2026, 12, 20, 9, 30, 0, 123457000, time.UTC))
 	require.NoError(t, err)

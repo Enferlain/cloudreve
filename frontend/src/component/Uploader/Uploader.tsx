@@ -34,10 +34,6 @@ const Uploader = () => {
   const uploadersRef = useRef<Base[]>([]);
   const [dropBgOpen, setDropBgOpen] = useState(false);
 
-  useEffect(() => {
-    uploadersRef.current = uploaders;
-  }, [uploaders]);
-
   const uploadEnabled = useRef<boolean>(false);
 
   const totalProgress = useAppSelector((state) => state.globalState.uploadProgress);
@@ -183,33 +179,47 @@ const Uploader = () => {
     }
   }, [uploadRawFiles, uploadRawPromiseId, handleUploaderError, uploadManager]);
 
+  const lastStatsKeyRef = useRef<string>("");
+
+  const publishStats = useCallback(() => {
+    const stats = computeUploadStats(uploadersRef.current);
+    const key = `${stats.totalFiles}|${stats.finishedFiles}|${stats.failedFiles}|${stats.canceledFiles}|${stats.resumableFiles}|${stats.activeFiles}|${stats.totalSize}|${stats.processedSize}|${stats.succeededSize}|${stats.badgeCount}`;
+    if (key === lastStatsKeyRef.current) {
+      return;
+    }
+    lastStatsKeyRef.current = key;
+    dispatch(
+      setUploadProgress({
+        progress: {
+          totalSize: stats.totalSize,
+          processedSize: stats.processedSize,
+          succeededSize: stats.succeededSize,
+          totalFiles: stats.totalFiles,
+          finishedFiles: stats.finishedFiles,
+          failedFiles: stats.failedFiles,
+          canceledFiles: stats.canceledFiles,
+          resumableFiles: stats.resumableFiles,
+          activeFiles: stats.activeFiles,
+          percent: stats.percent,
+        },
+        count: stats.badgeCount,
+      }),
+    );
+  }, [dispatch]);
+
+  useEffect(() => {
+    uploadersRef.current = uploaders;
+    publishStats();
+  }, [uploaders, publishStats]);
+
   useEffect(() => {
     const unfinished = uploadManager.resumeTasks();
-    setUploaders((uploaders) => [
-      ...uploaders,
-      ...unfinished.filter((u) => uploaders.find((v) => v.key() === u.key()) === undefined),
-    ]);
-
-    const publishStats = () => {
-      const stats = computeUploadStats(uploadersRef.current);
-      dispatch(
-        setUploadProgress({
-          progress: {
-            totalSize: stats.totalSize,
-            processedSize: stats.processedSize,
-            succeededSize: stats.succeededSize,
-            totalFiles: stats.totalFiles,
-            finishedFiles: stats.finishedFiles,
-            failedFiles: stats.failedFiles,
-            canceledFiles: stats.canceledFiles,
-            resumableFiles: stats.resumableFiles,
-            activeFiles: stats.activeFiles,
-            percent: stats.percent,
-          },
-          count: stats.badgeCount,
-        }),
-      );
-    };
+    if (unfinished.length > 0) {
+      setUploaders((uploaders) => [
+        ...uploaders,
+        ...unfinished.filter((u) => uploaders.find((v) => v.key() === u.key()) === undefined),
+      ]);
+    }
 
     const timer = setInterval(publishStats, 1000);
     return () => {

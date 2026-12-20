@@ -160,3 +160,40 @@ func TestTaskDeleteByReappliesPredicatesOnConcurrentStatusChange(t *testing.T) {
 	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE id = ?", targetID).Scan(&cnt))
 	require.Equal(t, 1, cnt, "task transitioned completed->queued before DELETE must not be deleted")
 }
+
+func TestActivityDeleteBeforeReappliesPredicatesOnConcurrentChange(t *testing.T) {
+	ctx := context.Background()
+	_, rawDB, _ := openTestSQLiteWAL(t, 1)
+	baseDrv := entsql.OpenDB(dialect.SQLite, rawDB)
+	var keptID, deletedID int
+	drv := &interceptDeleteDriver{
+		Driver: baseDrv,
+		onBeforeDelete: func(ctx context.Context) error {
+			// Move kept event into the retention window AFTER ID selection and before DELETE.
+			_, err := rawDB.ExecContext(ctx, "UPDATE activity_events SET created_at = ? WHERE id = ?", time.Now(), keptID)
+			return err
+		},
+	}
+	client := ent.NewClient(ent.Driver(drv))
+	t.Cleanup(func() { _ = client.Close() })
+	ac := NewActivityClient(client, conf.SQLiteDB)
+
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	kept, err := client.ActivityEvent.Create().SetType(1).SetCreatedAt(oldTime).Save(ctx)
+	require.NoError(t, err)
+	keptID = kept.ID
+	del, err := client.ActivityEvent.Create().SetType(1).SetCreatedAt(oldTime).Save(ctx)
+	require.NoError(t, err)
+	deletedID = del.ID
+
+	n, err := ac.DeleteBefore(ctx, time.Now().Add(-24*time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.True(t, drv.fired)
+
+	var cnt int
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM activity_events WHERE id = ?", deletedID).Scan(&cnt))
+	require.Equal(t, 0, cnt)
+	require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM activity_events WHERE id = ?", keptID).Scan(&cnt))
+	require.Equal(t, 1, cnt)
+}

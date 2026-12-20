@@ -225,4 +225,27 @@ describe("computeUploadStats", () => {
     expect(transitions).not.toContain(Status.finished);
     localStorage.removeItem(u.key());
   });
+
+  it("handles empty list, all-canceled, non-finite sizes, and loaded > size clamping", () => {
+    const empty = computeUploadStats([]);
+    expect(empty.totalFiles).toBe(0);
+    expect(empty.percent).toBe(0);
+    expect(empty.allFinished).toBe(false);
+    expect(empty.badgeCount).toBe(0);
+
+    const onlyCanceled = computeUploadStats([makeUploader("x.flac", 100, Status.canceled, 50)]);
+    expect(onlyCanceled.canceledFiles).toBe(1);
+    expect(onlyCanceled.totalSize).toBe(0);
+    expect(onlyCanceled.percent).toBe(0);
+    expect(onlyCanceled.allFinished).toBe(false);
+
+    const clamped = makeUploader("over.flac", 100, Status.processing, 250);
+    const badSize = makeUploader("nan.flac", Number.NaN, Status.processing, 100);
+    const negSize = makeUploader("neg.flac", -50, Status.processing, 10);
+    const res = computeUploadStats([clamped, badSize, negSize]);
+    expect(res.totalSize).toBe(100);
+    expect(res.processedSize).toBe(100);
+    expect(res.percent).toBe(100);
+    expect(res.allFinished).toBe(false);
+  });
 });

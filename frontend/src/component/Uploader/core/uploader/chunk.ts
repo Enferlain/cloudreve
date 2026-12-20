@@ -1,3 +1,4 @@
+import { CanceledError } from "axios";
 import * as utils from "../utils";
 import Base from "./base";
 import { EncryptedBlob } from "./encrypt/blob";
@@ -118,7 +119,7 @@ export default abstract class Chunk extends Base {
   ): Promise<void> {
     // Check for cancellation before attempting upload
     if (this.cancelToken.token.reason) {
-      throw new Error("Upload cancelled by user");
+      throw new CanceledError("Upload cancelled by user");
     }
 
     try {
@@ -148,7 +149,7 @@ export default abstract class Chunk extends Base {
           // Cancel the timeout if upload is cancelled
           this.cancelToken.token.promise?.then(() => {
             clearTimeout(timeout);
-            reject(new Error("Upload cancelled during retry delay"));
+            reject(new CanceledError("Upload cancelled during retry delay"));
           });
         });
 

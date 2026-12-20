@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -775,58 +776,64 @@ func (m *UploadSentinelCheckTask) Do(ctx context.Context) (task.Status, error) {
 		return task.StatusError, fmt.Errorf("failed to unmarshal state: %w", err)
 	}
 
-	if state.Session == nil {
+	if state.Session == nil || state.Session.Props == nil ||
+		state.Session.Props.Uri == nil || state.Session.Props.UploadSessionID == "" {
+		l.Warning("Upload sentinel check [%d] skipped: incomplete session metadata.", m.ID())
 		return task.StatusCompleted, nil
 	}
 
 	l.Info("Upload sentinel check triggered, clean up stale place holder entity [%d].", state.Session.EntityID)
 	entity, err := fm.fs.GetEntity(ctx, state.Session.EntityID)
 	if err != nil {
-		l.Debug("Failed to get entity [%d]: %s, skip sentinel check.", state.Session.EntityID, err)
-		return task.StatusCompleted, nil
+		if isMissingPlaceholderError(err) {
+			l.Debug("Entity [%d] not found, skip sentinel check.", state.Session.EntityID)
+			return task.StatusCompleted, nil
+		}
+		return task.StatusError, fmt.Errorf("failed to get entity [%d] for sentinel check: %w", state.Session.EntityID, err)
 	}
 	if entity.UploadSessionID() == nil {
 		// Upload already completed and cleared its placeholder upload session ID.
 		return task.StatusCompleted, nil
 	}
-	if state.Session.Props != nil && state.Session.Props.UploadSessionID != "" &&
-		entity.UploadSessionID().String() != state.Session.Props.UploadSessionID {
+	if entity.UploadSessionID().String() != state.Session.Props.UploadSessionID {
 		// Entity no longer belongs to this upload session.
 		return task.StatusCompleted, nil
 	}
 
-	if state.Session.Props != nil && state.Session.Props.Uri != nil && state.Session.Props.UploadSessionID != "" {
-		cancelErr := fm.CancelUploadSession(ctx, state.Session.Props.Uri, state.Session.Props.UploadSessionID)
-		if cancelErr == nil {
-			return task.StatusCompleted, nil
-		}
-
-		// Re-check entity state before any destructive fallback so a racing
-		// upload completion or transient DB error can never delete a live blob.
-		refreshed, gerr := fm.fs.GetEntity(ctx, state.Session.EntityID)
-		if gerr != nil {
-			if ent.IsNotFound(gerr) {
-				return task.StatusCompleted, nil
-			}
-			return task.StatusError, fmt.Errorf("sentinel cancel failed (%w) and entity re-check failed: %v", cancelErr, gerr)
-		}
-		if refreshed.UploadSessionID() == nil || refreshed.UploadSessionID().String() != state.Session.Props.UploadSessionID {
-			l.Info("Upload sentinel check [%d] aborted: entity [%d] is no longer owned by session %q.", m.ID(), state.Session.EntityID, state.Session.Props.UploadSessionID)
-			return task.StatusCompleted, nil
-		}
-		if inventory.IsTransientDBError(cancelErr) {
-			return task.StatusError, fmt.Errorf("sentinel CancelUploadSession hit transient DB error: %w", cancelErr)
-		}
-		l.Debug("Sentinel CancelUploadSession for entity [%d] returned %s, falling back to blob delete.", state.Session.EntityID, cancelErr)
+	cancelErr := fm.CancelUploadSession(ctx, state.Session.Props.Uri, state.Session.Props.UploadSessionID)
+	if cancelErr == nil {
+		return task.StatusCompleted, nil
 	}
 
-	_, d, err := fm.getEntityPolicyDriver(ctx, entity, nil)
+	// Re-check entity state before any destructive fallback so a racing
+	// upload completion, lock conflict, or transient DB error can never delete
+	// a live blob.
+	refreshed, gerr := fm.fs.GetEntity(ctx, state.Session.EntityID)
+	if gerr != nil {
+		if isMissingPlaceholderError(gerr) {
+			return task.StatusCompleted, nil
+		}
+		return task.StatusError, fmt.Errorf("sentinel cancel failed (%w) and entity re-check failed: %v", cancelErr, gerr)
+	}
+	if refreshed.UploadSessionID() == nil || refreshed.UploadSessionID().String() != state.Session.Props.UploadSessionID {
+		l.Info("Upload sentinel check [%d] aborted: entity [%d] is no longer owned by session %q.", m.ID(), state.Session.EntityID, state.Session.Props.UploadSessionID)
+		return task.StatusCompleted, nil
+	}
+	if inventory.IsTransientDBError(cancelErr) {
+		return task.StatusError, fmt.Errorf("sentinel CancelUploadSession hit transient DB error: %w", cancelErr)
+	}
+	if !isMissingPlaceholderError(cancelErr) {
+		return task.StatusError, fmt.Errorf("sentinel CancelUploadSession failed (refusing blob delete): %w", cancelErr)
+	}
+	l.Debug("Sentinel CancelUploadSession for entity [%d] reported missing placeholder (%s), falling back to blob delete.", state.Session.EntityID, cancelErr)
+
+	_, d, err := fm.getEntityPolicyDriver(ctx, refreshed, nil)
 	if err != nil {
 		l.Debug("Failed to get storage driver for entity [%d]: %s", state.Session.EntityID, err)
 		return task.StatusError, err
 	}
 
-	_, err = d.Delete(ctx, entity.Source())
+	_, err = d.Delete(ctx, refreshed.Source())
 	if err != nil {
 		l.Debug("Failed to delete entity source [%d]: %s", state.Session.EntityID, err)
 		return task.StatusError, err
@@ -837,4 +844,17 @@ func (m *UploadSentinelCheckTask) Do(ctx context.Context) (task.Status, error) {
 	}
 
 	return task.StatusCompleted, nil
+}
+
+// isMissingPlaceholderError reports whether CancelUploadSession failed because
+// the placeholder file or upload session no longer exists in the database.
+func isMissingPlaceholderError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ent.IsNotFound(err) || errors.Is(err, fs.ErrEntityNotExist) {
+		return true
+	}
+	var appErr serializer.AppError
+	return errors.As(err, &appErr) && appErr.Code == serializer.CodeNotFound
 }

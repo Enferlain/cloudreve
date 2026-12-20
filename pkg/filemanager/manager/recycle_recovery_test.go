@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -20,6 +21,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/lock"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
@@ -205,4 +207,89 @@ func TestUploadSentinelCheckTaskReplaySafety(t *testing.T) {
 
 	// 3. Entity already deleted by prior execution before terminal persist failed: returns Completed cleanly.
 	require.Equal(t, task.StatusCompleted, runSentinel(999999, origSID.String(), "cloudreve://my/gone.flac"))
+
+	// 4. Empty/missing Props.UploadSessionID: must abort cleanly without deleting blob.
+	emptySIDPath := filepath.Join(storageDir, "empty-sid.flac")
+	require.NoError(t, os.WriteFile(emptySIDPath, []byte("keep"), 0o644))
+	emptySIDEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(emptySIDPath).SetSize(4).
+		SetReferenceCount(1).SetUploadSessionID(origSID).SetStoragePolicyID(policy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+	require.Equal(t, task.StatusCompleted, runSentinel(emptySIDEnt.ID, "", "cloudreve://my/empty-sid.flac"))
+	_, err = os.Stat(emptySIDPath)
+	require.NoError(t, err, "blob must never be deleted when Props.UploadSessionID is empty")
+
+	// 5. CancelUploadSession fails due to lock conflict on an active upload:
+	// must return StatusError and NEVER fall through to d.Delete!
+	lockedPath := filepath.Join(storageDir, "locked.flac")
+	require.NoError(t, os.WriteFile(lockedPath, []byte("uploading"), 0o644))
+	rootFolder, err := client.File.Create().
+		SetName("").SetOwnerID(u.ID).SetType(int(types.FileTypeFolder)).SetStoragePoliciesID(policy.ID).Save(ctx)
+	require.NoError(t, err)
+	lockedFile, err := client.File.Create().
+		SetName("locked.flac").SetOwnerID(u.ID).SetType(int(types.FileTypeFile)).
+		SetParent(rootFolder).SetStoragePoliciesID(policy.ID).SetSize(9).Save(ctx)
+	require.NoError(t, err)
+	lockedEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(lockedPath).SetSize(9).
+		SetReferenceCount(1).SetUploadSessionID(origSID).SetStoragePolicyID(policy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+	require.NoError(t, client.Entity.UpdateOne(lockedEnt).AddFile(lockedFile).Exec(ctx))
+	require.NoError(t, client.File.UpdateOne(lockedFile).SetPrimaryEntity(lockedEnt.ID).Exec(ctx))
+
+	// Hold an active upload lock on locked.flac using the shared lock system.
+	lockedURI, err := fs.NewUriFromString("cloudreve://my/locked.flac")
+	require.NoError(t, err)
+	ns := hashid.EncodeUserID(dep.HashIDEncoder(), u.ID) + "/" + string(lockedURI.FileSystem())
+	tokens, err := dep.LockSystem().Create(time.Now(), lock.LockDetails{
+		Root:      lockedURI.Path(),
+		Ns:        ns,
+		Duration:  time.Minute,
+		ZeroDepth: true,
+		Owner: lock.Owner{
+			Application: fs.LockApp(fs.ApplicationUpload),
+			UserID:      u.ID,
+		},
+		Type: types.FileTypeFile,
+	})
+	require.NoError(t, err)
+	defer func() { _ = dep.LockSystem().Unlock(time.Now(), tokens...) }()
+
+	lockState, err := json.Marshal(&UploadSentinelCheckTaskState{
+		Session: &fs.UploadSession{
+			EntityID: lockedEnt.ID,
+			Policy:   policy,
+			Props: &fs.UploadProps{
+				Uri:             lockedURI,
+				UploadSessionID: origSID.String(),
+			},
+		},
+	})
+	require.NoError(t, err)
+	lockTaskRow, err := tc.New(ctx, &inventory.TaskArgs{
+		Status:       task.StatusProcessing,
+		Type:         queue.UploadSentinelCheckTaskType,
+		OwnerID:      u.ID,
+		PublicState:  &types.TaskPublicState{},
+		PrivateState: string(lockState),
+	})
+	require.NoError(t, err)
+	lockTaskRow.SetUser(u)
+	st, err := NewUploadSentinelCheckTaskFromModel(lockTaskRow).Do(ctx)
+	require.Error(t, err, "lock conflict in CancelUploadSession must return error instead of falling through to delete")
+	require.Equal(t, task.StatusError, st)
+	_, err = os.Stat(lockedPath)
+	require.NoError(t, err, "locked active upload blob must never be deleted by sentinel fallback")
+
+	// 6. CancelUploadSession fails specifically because placeholder File row is missing:
+	// fallback safely deletes the orphaned blob.
+	orphanPath := filepath.Join(storageDir, "orphan.flac")
+	require.NoError(t, os.WriteFile(orphanPath, []byte("orphan"), 0o644))
+	orphanEnt, err := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).SetSource(orphanPath).SetSize(6).
+		SetReferenceCount(0).SetUploadSessionID(origSID).SetStoragePolicyID(policy.ID).SetCreatedBy(u.ID).Save(ctx)
+	require.NoError(t, err)
+	require.Equal(t, task.StatusCompleted, runSentinel(orphanEnt.ID, origSID.String(), "cloudreve://my/orphan.flac"))
+	_, err = os.Stat(orphanPath)
+	require.True(t, os.IsNotExist(err), "orphaned blob with missing placeholder File row should be cleaned up")
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -263,6 +264,7 @@ func canonicalizeJSON(s string) ([]byte, error) {
 	if err := dec.Decode(&parsed); err != nil {
 		return nil, err
 	}
+	parsed = normalizeJSONNumbers(parsed)
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -270,6 +272,42 @@ func canonicalizeJSON(s string) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// normalizeJSONNumbers rewrites JSON number lexemes (e.g. "1e2", "-0", "1.50")
+// into a single canonical decimal form matching PostgreSQL jsonb normalization.
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, elem := range x {
+			x[k] = normalizeJSONNumbers(elem)
+		}
+		return x
+	case []any:
+		for i, elem := range x {
+			x[i] = normalizeJSONNumbers(elem)
+		}
+		return x
+	case json.Number:
+		r, ok := new(big.Rat).SetString(x.String())
+		if !ok {
+			return x
+		}
+		if r.Sign() == 0 {
+			return json.Number("0")
+		}
+		if r.IsInt() {
+			return json.Number(r.Num().String())
+		}
+		// Exact finite decimal for JSON numbers (denominator has only 2 and 5 factors).
+		prec, exact := r.FloatPrec()
+		if exact {
+			return json.Number(r.FloatString(prec))
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 func verifyTotals(ctx context.Context, sq *sql.DB, pgTx *sql.Tx, rep *Report) error {

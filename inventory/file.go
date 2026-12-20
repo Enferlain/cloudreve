@@ -232,6 +232,8 @@ type FileClient interface {
 	RemoveStaleEntities(ctx context.Context, file *ent.File) (StorageDiff, error)
 	// RemoveEntitiesByID hard-delete entities by IDs.
 	RemoveEntitiesByID(ctx context.Context, ids ...int) (map[int]int64, error)
+	// RemoveUnreferencedEntitiesByID hard-deletes only entities whose reference_count <= 0.
+	RemoveUnreferencedEntitiesByID(ctx context.Context, ids ...int) error
 	// UpdateEntityProps persists mutated EntityProps back to the given entities.
 	UpdateEntityProps(ctx context.Context, entities ...*ent.Entity) error
 	// RelocateEntity moves an entity's blob record to a different storage policy:
@@ -609,6 +611,22 @@ func (f *fileClient) RemoveEntitiesByID(ctx context.Context, ids ...int) (map[in
 	}
 
 	return storageReduced, nil
+}
+
+func (f *fileClient) RemoveUnreferencedEntitiesByID(ctx context.Context, ids ...int) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	groups, _ := f.batchInConditionEntityID(math.MaxInt, 10, 1, ids)
+	ctx = schema.SkipSoftDelete(ctx)
+	for _, group := range groups {
+		if _, err := f.client.Entity.Delete().
+			Where(group, entity.ReferenceCountLTE(0)).
+			Exec(ctx); err != nil {
+			return fmt.Errorf("failed to remove unreferenced entities %v: %w", group, err)
+		}
+	}
+	return nil
 }
 
 func (f *fileClient) RelocateEntity(ctx context.Context, entity *ent.Entity, newSource string, dstPolicyID int) error {
@@ -1184,8 +1202,18 @@ func (f *fileClient) CreateFile(ctx context.Context, root *ent.File, args *Creat
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to get linked entity: %v", err)
 		}
-		if err := f.client.Entity.UpdateOne(linked).AddFile(newFile).AddReferenceCount(1).Exec(ctx); err != nil {
+		// Guard against racing with entity recycling: only link an entity whose
+		// reference_count is still > 0.
+		n, err := f.client.Entity.Update().
+			Where(entity.ID(linked.ID), entity.ReferenceCountGT(0)).
+			AddFile(newFile).
+			AddReferenceCount(1).
+			Save(ctx)
+		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to link entity: %v", err)
+		}
+		if n == 0 {
+			return nil, nil, nil, fmt.Errorf("linked entity %d is no longer referenced", linked.ID)
 		}
 		if err := f.client.File.UpdateOne(newFile).SetPrimaryEntity(linked.ID).SetSize(linked.Size).Exec(ctx); err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to set primary entity: %v", err)
