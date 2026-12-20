@@ -1,0 +1,81 @@
+# Fork Changes
+
+Tracks changes in `Enferlain/cloudreve` (`master`) relative to `upstream/master` (`https://github.com/Dvorinka/cloudreve.git`, base commit `4a25d6f8`, tag `v4.23.25`).
+
+Purpose: keep a hardened, reproducible private family NAS build for NixOS behind VPN + Authelia without diverging into a large rewrite.
+
+## Commit Log (oldest → newest)
+
+| Commit | Summary |
+| --- | --- |
+| `b344496b` | `chore: pre-review NAS hardening and NixOS packaging` |
+| `e642d0bf` | `fix: address local review findings in OIDC, admin settings, localfs, and Nix` |
+| `2673fb15` | `chore(nix): pin flake inputs/hashes, upgrade Go to 1.27.5, and wire OptionOverwrite in master` |
+| `cd287f05` | `fix(shared_with_me): enable collaborative ACL uploads/actions, owner policy loading, and breadcrumbs` |
+| `8dae6100` | `fix(user): clean up SSO bindings and foreign keys on account deletion` |
+
+## Changes by Area
+
+### 1. OIDC & Session Security (`b344496b`, `e642d0bf`, `2673fb15`)
+- `service/user/sso.go`, `pkg/auth/oidc_consumer.go`, `inventory/ssobinding.go`, `pkg/cache/{driver,memo,redis}.go`:
+  - Bind accounts permanently by `(issuer, subject)` with automatic email linking disabled by default (`sso_auto_link_by_email = 0`).
+  - Require verified email by default (including UserInfo `email_verified` fallback) and exact UserInfo subject match.
+  - Bind OIDC `state` to the initiating browser cookie (`cloudreve_sso_state`) checked before consuming KV state, with atomic single-use state and exchange-ticket consumption.
+  - Enforce `sso_allowed_groups` across all resolution paths (provision, bound login, and email auto-link).
+  - Block protocol-relative and backslash (`/\`) redirects in `sanitizeSSORedirect` and `frontend/src/component/Pages/Login/Signin/SSOCallback.tsx`.
+  - Allowlist the configured `sso_issuer` hostname in SSRF checks while preserving standard Go TLS CA verification (supports private CAs via `security.pki.certificateFiles` / `SSL_CERT_FILE`).
+  - Support PKCE S256.
+- `pkg/auth/jwt.go`: Restrict JWT parsing to `HS256` (`jwt.WithValidMethods`) and propagate revocability on refresh (`Revocable: len(claims.StateHash) > 0`).
+- `service/user/sso_test.go`: Regression tests including first-user (`ID == 1`) Admin elevation with `sso_auto_link_by_email = 0`.
+
+### 2. Authorization & Attack-Surface Reduction (`b344496b`, `e642d0bf`, `2673fb15`)
+- `application/dependency/dependency.go`, `application/dependency/setting_overwrite_test.go`: Wire `setting.NewConfSettingStore` (`[OptionOverwrite]`) into `MasterMode` ahead of KV and DB settings (`Env -> Conf -> KV -> DB`).
+- `middleware/auth.go`, `routers/router.go`, `service/admin/site.go`, `pkg/setting/{provider,types}.go`:
+  - Add `disable_delegated_admin` gate in `IsAdminOrDelegated` and `AdminSection`.
+  - Enforce delegated-admin settings allowlist on both writes and reads (`GetSetting` in `service/admin/site.go`).
+  - Fix WebDAV auth check in `WebDAVAuth()` (`if username != ""` instead of `if username == ""` when recording failed login audit for known users).
+  - Add backend toggles to disable remote downloads, payments, credits, SMS, QQ/WeChat auth, MCP access, and self-update.
+- `application/constants/constants.go`, `pkg/updatecheck/{selfupdate,updatecheck}.go`, `service/admin/update.go`: Add build-time `-ldflags` `DisableSelfUpdate` flag (`SelfUpdateDisabled()`).
+- `pkg/request/{options,request,ssrf}.go`, `pkg/request/ssrftest/ssrf_test.go`: Connect-time SSRF protection.
+- `frontend/src/component/Viewers/DrawIO/{DrawIOViewer.tsx,drawio.ts}`, `frontend/src/component/Viewers/Wopi.tsx`: Viewer `postMessage` origin/source validation.
+- Tests: `middleware/adminsection_test.go`, `routers/router_test.go`, `service/admin/site_test.go`.
+
+### 3. Upload, WebDAV & Local Storage Reliability (`b344496b`, `e642d0bf`)
+- `pkg/webdav/webdav.go`, `pkg/webdav/webdav_test.go`, `pkg/filemanager/lock/memlock.go`, `pkg/filemanager/fs/dbfs/lock.go`: Ranged WebDAV PUT session handling and lock ownership fixes.
+- `pkg/filemanager/manager/upload.go`, `pkg/filemanager/fs/dbfs/upload.go`, `service/explorer/upload.go`: Upload completion concurrency, chunk validation, and stale/abandoned placeholder handling.
+- `pkg/filemanager/driver/local/local.go`, `pkg/filemanager/driver/local/local_test.go`: `os.OpenRoot` local storage containment and empty-ancestor cleanup inside the open root.
+
+### 4. Collaborative `shared_with_me` ACL Fixes (`cd287f05`)
+- `pkg/filemanager/fs/dbfs/sharewithme_navigator.go`: Eager-load `inventory.LoadUserGroup{}` alongside `inventory.LoadFileUser{}` in `resolveSharedRoot` and `Children` so owner group / `storage_policy` resolves properly.
+- `pkg/filemanager/fs/dbfs/dbfs.go`: Fix `Capacity` to read `u.Storage` instead of `f.user.Storage`.
+- `frontend/src/component/FileManager/ContextMenu/useActionDisplayOpt.ts`: Include `Filesystem.shared_with_me` for collaborative folder creation/upload/rename/delete actions while keeping owner-only and copy/move restrictions intact.
+- `frontend/src/redux/fileManagerSlice.ts`, `frontend/src/component/FileManager/TopBar/BreadcrumbButton.tsx`: Cache `list.parent` in `fm.tree[parent.path].file` and display the folder name instead of the encoded ID in `shared_with_me` breadcrumbs.
+- Tests: `pkg/filemanager/fs/dbfs/shared_with_me_collab_test.go`, `service/explorer/shared_with_me_collab_test.go`, `frontend/src/component/FileManager/ContextMenu/useActionDisplayOpt.test.ts`.
+
+### 5. Account Deletion Lifecycle (`8dae6100`)
+- `inventory/user.go` (`userClient.Delete`): Hard-delete (`schema.SkipSoftDelete(ctx)`) `SsoBinding`, `GroupMembership`, `UserGrant`, `CreditTxn`, `PaymentOrder`, `SharePurchase` (as buyer or on owned shares), `Share`, `FsEvent`, user-subject `AclEntry`, plus existing `DavAccount`, `Passkey`, `Task`, and `OAuthGrant` inside the deletion transaction. Keeps `Entity.CreatedBy` and `GiftCode.UsedByID` on `ON DELETE SET NULL` so files uploaded by a deleted collaborator into shared folders remain intact.
+- `inventory/ssobinding.go` (`ssoBindingClient.Unbind`): Pass `schema.SkipSoftDelete(ctx)` to avoid lingering soft-deleted binding rows.
+- `inventory/file.go` (`DeleteNodes`, `Delete`, `DeleteByUser`, `deleteFileBatchArtifacts`): Hard-delete `SharePurchase` before `Share` when deleting files, and apply `schema.SkipSoftDelete(ctx)` in `DeleteByUser`.
+- Tests: `inventory/user_delete_test.go`, `service/admin/user_delete_test.go` (both using SQLite `?_fk=1`).
+
+### 6. SSD/HDD NAS Efficiency, Dependencies & Licensing (`b344496b`)
+- `inventory/client.go`: Enable `PRAGMA temp_store = MEMORY;` on SQLite connections.
+- `pkg/crontab/crontab.go`, `pkg/crontab/crontab_test.go`: Treat `""`, `off`, and `disabled` cron specs as disabled (`isDisabledCron`).
+- `pkg/filemanager/manager/recycle.go`: Skip queuing persisted recycle tasks when no stale entities exist.
+- `go.mod` / `go.sum`: Bump `golang.org/x/net` (`v0.62.0` → `v0.64.0`) and `golang.org/x/crypto` (`v0.59.0` → `v0.60.0`).
+- Licensing metadata: Set `license = "MIT"` in `desktop/src-tauri/Cargo.toml` and add `frontend/LICENSE` (GPLv3).
+
+### 7. NixOS Packaging & Deployment Docs (`b344496b`, `e642d0bf`, `2673fb15`)
+- `flake.nix`, `flake.lock`, `nix/package.nix`:
+  - Pinned `flake.lock`, `offlineCache.hash`, and `vendorHash`.
+  - Overrides `go_1_27` to Go `1.27.5` (`GO-2026-7037`..`GO-2026-7052`).
+  - Builds frontend offline, embeds `application/statics/assets.zip`, compiles with `CGO_ENABLED=0` and `DisableSelfUpdate=true`, and renames `Cloudreve` → `cloudreve`.
+  - Provides `nixosModules.default` (`services.cloudreve-hardened`) with systemd sandboxing, `tmpfiles.rules`, and SSD/HDD path separation (`stateDir`, `cacheDir`, `storageDirs`, `configFile`).
+- `docs/nixos-deployment.md`: Deployment, hardened `conf.ini`, initial Admin Authelia onboarding, private-CA TLS, idle-disk notes, and coordinated snapshot backup procedure.
+
+## Rebase Notes
+
+When updating from `upstream/master`:
+1. Check whether upstream fixed any items in sections 4–5 (collaborative `shared_with_me`, account deletion FK cleanup) or bumped `golang.org/x/{net,crypto}` before keeping duplicate hunks.
+2. Refresh `nix/package.nix` (`offlineCache.hash` if `frontend/yarn.lock` changed; `vendorHash` if `go.mod`/`go.sum` changed) and re-check whether the Go `1.27.5` override is still needed for the pinned `nixpkgs` revision.
+3. Update this file with the new base commit and any dropped/adjusted changes.
