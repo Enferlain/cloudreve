@@ -107,6 +107,13 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
   - Docs: `docs/database-recovery-and-pg-migration.md`.
   - Tests: `inventory/retention_test.go`.
 
+### 9. Localization (uncommitted / `cloudreve-94h`)
+- `frontend/src/i18n.ts`: Register `{ code: "hu-HU", displayName: "Magyar" }` in the `languages` array.
+- `frontend/public/locales/hu-HU/`: Add informal Hungarian (`tegezés`) translations matching `en-US` across all 5 namespaces (`common.json`, `application.json`, `dashboard.json`, `image_editor.json`, `markdown_editor.json`).
+  - Preserves all keys, key order, array lengths, `{{placeholders}}`, `<N>...</N>` / HTML tags, `$t(...)` nesting, and single-brace template variables.
+  - Uses Hungarian CLDR numeral conventions (singular noun after counts), dayjs duration bracketed labels (`s [másodperc]`, `m [perc] s [másodperc]`, `H [óra] m [perc]`, `{{d}} nap`), and locale codes (`hu_HU` / `hu`).
+  - PDF.js already ships Hungarian at `frontend/public/assets/pdfjs/locale/hu/viewer.ftl`. No backend changes needed.
+
 ## Rebase Notes
 
 When updating from `upstream/master`:

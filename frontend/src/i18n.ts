@@ -90,6 +90,10 @@ export const languages = [
     code: "ar-AR",
     displayName: "العربية",
   },
+  {
+    code: "hu-HU",
+    displayName: "Magyar",
+  },
 ];
 
 export default i18n;

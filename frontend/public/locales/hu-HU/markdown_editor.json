@@ -1,0 +1,127 @@
+{
+  "editor": {
+    "sideBySide": "Egymás mellett",
+    "blocks": "Blokkok",
+    "lists": "Listák",
+    "insert": "Beszúrás",
+    "error": "A szerkesztő nem tudta végrehajtani ezt a műveletet.",
+    "uploadUnavailable": "A képfeltöltés nem érhető el."
+  },
+  "frontmatterEditor": {
+    "title": "Dokumentum frontmatter szerkesztése",
+    "key": "Kulcs",
+    "value": "Érték",
+    "addEntry": "Bejegyzés hozzáadása"
+  },
+  "dialogControls": {
+    "save": "Mentés",
+    "cancel": "Mégse"
+  },
+  "uploadImage": {
+    "uploadFile": "Fájl feltöltése",
+    "pasteLink": "vagy hivatkozás beillesztése",
+    "uploading": "Feltöltés...",
+    "invalidUrl": "Érvénytelen vagy nem támogatott kép-URL.",
+    "emptyImage": "Nincs megadva kép",
+    "dialogTitle": "Kép feltöltése",
+    "uploadInstructions": "Tölts fel egy képet az eszközödről:",
+    "addViaUrlInstructions": "Vagy adj hozzá egy képet URL-ből / relatív elérési útból (az aktuális fájlhoz képest):",
+    "autoCompletePlaceholder": "Válassz ki vagy illessz be egy kép-URL-t",
+    "addViaUrlInstructionsNoUpload": "Kép URL-je:",
+    "alt": "Alt szöveg:",
+    "title": "Cím:"
+  },
+  "imageEditor": {
+    "deleteImage": "Kép törlése",
+    "editImage": "Kép szerkesztése"
+  },
+  "createLink": {
+    "url": "URL",
+    "urlPlaceholder": "Válassz ki vagy illessz be egy URL-t",
+    "title": "Cím",
+    "saveTooltip": "URL beállítása",
+    "cancelTooltip": "Módosítás visszavonása"
+  },
+  "linkPreview": {
+    "open": "{{url}} megnyitása új ablakban",
+    "edit": "Hivatkozás szerkesztése",
+    "copyToClipboard": "Másolás a vágólapra",
+    "copied": "Másolva!",
+    "remove": "Hivatkozás eltávolítása"
+  },
+  "table": {
+    "deleteTable": "Táblázat törlése",
+    "columnMenu": "Oszlop menü",
+    "textAlignment": "Szövegigazítás",
+    "alignLeft": "Balra igazítás",
+    "alignCenter": "Középre igazítás",
+    "alignRight": "Jobbra igazítás",
+    "insertColumnLeft": "Oszlop beszúrása ettől balra",
+    "insertColumnRight": "Oszlop beszúrása ettől jobbra",
+    "deleteColumn": "Oszlop törlése",
+    "rowMenu": "Sor menü",
+    "insertRowAbove": "Sor beszúrása e fölé",
+    "insertRowBelow": "Sor beszúrása ez alá",
+    "deleteRow": "Sor törlése"
+  },
+  "toolbar": {
+    "blockTypes": {
+      "paragraph": "Bekezdés",
+      "quote": "Idézet",
+      "heading": "Címsor {{level}}"
+    },
+    "blockTypeSelect": {
+      "selectBlockTypeTooltip": "Blokktípus kiválasztása",
+      "placeholder": "Blokktípus"
+    },
+    "toggleGroup": "csoport váltása",
+    "removeBold": "Félkövér eltávolítása",
+    "bold": "Félkövér",
+    "removeItalic": "Dőlt eltávolítása",
+    "italic": "Dőlt",
+    "underline": "Aláhúzás eltávolítása",
+    "removeUnderline": "Aláhúzás",
+    "removeInlineCode": "Kódformázás eltávolítása",
+    "inlineCode": "Beágyazott kódformázás",
+    "link": "Hivatkozás létrehozása",
+    "richText": "Formázott szöveg",
+    "diffMode": "Összehasonlító mód",
+    "source": "Forráskód mód",
+    "admonition": "Kiemelt megjegyzés beszúrása",
+    "codeBlock": "Kódblokk beszúrása",
+    "editFrontmatter": "Frontmatter szerkesztése",
+    "insertFrontmatter": "Frontmatter beszúrása",
+    "image": "Kép beszúrása",
+    "insertSandpack": "Sandpack beszúrása",
+    "table": "Táblázat beszúrása",
+    "thematicBreak": "Elválasztóvonal beszúrása",
+    "bulletedList": "Felsorolás",
+    "numberedList": "Számozott lista",
+    "checkList": "Feladatlista",
+    "deleteSandpack": "Kódblokk törlése",
+    "undo": "Visszavonás {{shortcut}}",
+    "redo": "Újra {{shortcut}}",
+    "superscript": "Felső index",
+    "subscript": "Alsó index",
+    "strikethrough": "Áthúzott",
+    "removeSubscript": "Alsó index eltávolítása",
+    "removeSuperscript": "Felső index eltávolítása",
+    "removeStrikethrough": "Áthúzás eltávolítása"
+  },
+  "admonitions": {
+    "note": "Megjegyzés",
+    "tip": "Tipp",
+    "danger": "Veszély",
+    "info": "Információ",
+    "caution": "Figyelem",
+    "changeType": "Megjegyzés típusának kiválasztása",
+    "placeholder": "Megjegyzés típusa"
+  },
+  "codeBlock": {
+    "language": "Kódblokk nyelve",
+    "selectLanguage": "Kódblokk nyelvének kiválasztása"
+  },
+  "contentArea": {
+    "editableMarkdown": "Szerkeszthető markdown"
+  }
+}
