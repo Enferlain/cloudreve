@@ -344,6 +344,8 @@ export function computeUploadStats(
 
 export interface SpeedSample {
   networkSpeed: number;
+  averageSpeed: number;
+  peakSpeed: number;
   etaSeconds: number | null;
   elapsedSeconds: number;
 }
@@ -355,15 +357,19 @@ export interface SpeedSample {
  */
 export class UploadSpeedTracker {
   private startMs: number | null = null;
+  private endMs: number | null = null;
   private lastSampleMs: number | null = null;
   private lastNetworkBytes = 0;
   private smoothedSpeed = 0;
+  private peakSpeed = 0;
 
   public reset(): void {
     this.startMs = null;
+    this.endMs = null;
     this.lastSampleMs = null;
     this.lastNetworkBytes = 0;
     this.smoothedSpeed = 0;
+    this.peakSpeed = 0;
   }
 
   public sample(
@@ -371,25 +377,41 @@ export class UploadSpeedTracker {
     networkBytes: number,
     isTransferring: boolean,
     remainingLogicalBytes: number,
+    isSettled = false,
   ): SpeedSample {
     const safeBytes = Number.isFinite(networkBytes) && networkBytes > 0 ? networkBytes : 0;
 
     if (this.startMs === null) {
-      if (isTransferring || safeBytes > 0) {
+      if (isTransferring || safeBytes > 0 || isSettled) {
         this.startMs = nowMs;
         this.lastSampleMs = nowMs;
         this.lastNetworkBytes = safeBytes;
+        if (isSettled) {
+          this.endMs = nowMs;
+        }
       }
-      return { networkSpeed: 0, etaSeconds: null, elapsedSeconds: 0 };
+      return { networkSpeed: 0, averageSpeed: 0, peakSpeed: 0, etaSeconds: null, elapsedSeconds: 0 };
     }
 
-    const elapsedSeconds = Math.max(0, (nowMs - this.startMs) / 1000);
+    if (isSettled) {
+      if (this.endMs === null) {
+        this.endMs = nowMs;
+      }
+    } else {
+      this.endMs = null;
+    }
+
+    const effectiveEndMs = this.endMs ?? nowMs;
+    const elapsedSeconds = Math.max(0, (effectiveEndMs - this.startMs) / 1000);
+    const averageSpeed = safeBytes > 0 && elapsedSeconds > 0 ? Math.round(safeBytes / elapsedSeconds) : 0;
 
     if (!isTransferring) {
       this.lastSampleMs = nowMs;
       this.lastNetworkBytes = Math.max(this.lastNetworkBytes, safeBytes);
       return {
         networkSpeed: 0,
+        averageSpeed,
+        peakSpeed: Math.round(this.peakSpeed),
         etaSeconds: null,
         elapsedSeconds,
       };
@@ -406,6 +428,9 @@ export class UploadSpeedTracker {
       } else {
         this.smoothedSpeed = alpha * instantSpeed + (1 - alpha) * this.smoothedSpeed;
       }
+      if (this.smoothedSpeed > this.peakSpeed) {
+        this.peakSpeed = this.smoothedSpeed;
+      }
       this.lastSampleMs = nowMs;
       this.lastNetworkBytes = safeBytes;
     }
@@ -413,7 +438,13 @@ export class UploadSpeedTracker {
     // Require meaningful transferred network bytes before showing speed or ETA
     // so deduplicated/zero-byte bursts never fabricate fake estimates.
     if (safeBytes === 0 || this.smoothedSpeed < 1) {
-      return { networkSpeed: 0, etaSeconds: null, elapsedSeconds };
+      return {
+        networkSpeed: 0,
+        averageSpeed,
+        peakSpeed: Math.round(this.peakSpeed),
+        etaSeconds: null,
+        elapsedSeconds,
+      };
     }
 
     const etaSeconds =
@@ -423,6 +454,8 @@ export class UploadSpeedTracker {
 
     return {
       networkSpeed: Math.round(this.smoothedSpeed),
+      averageSpeed,
+      peakSpeed: Math.round(this.peakSpeed),
       etaSeconds,
       elapsedSeconds,
     };

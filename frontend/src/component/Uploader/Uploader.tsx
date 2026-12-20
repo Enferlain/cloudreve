@@ -132,6 +132,7 @@ const Uploader = () => {
       stats.networkBytes,
       stats.phase === "transferring",
       Math.max(0, stats.totalSize - stats.processedSize),
+      stats.batchSettled,
     );
 
     const summaryDismissed = summaryDismissedRef.current;
@@ -158,6 +159,9 @@ const Uploader = () => {
       stats.batchSettled ? 1 : 0,
       summaryDismissed ? 1 : 0,
       speed.networkSpeed,
+      speed.averageSpeed,
+      speed.peakSpeed,
+      Math.round(speed.elapsedSeconds),
       speed.etaSeconds ?? "",
       enumerationRef.current.active ? 1 : 0,
       enumerationRef.current.files,
@@ -194,6 +198,8 @@ const Uploader = () => {
           rapidUploadedSize: stats.rapidUploadedSize,
           networkBytes: stats.networkBytes,
           networkSpeed: speed.networkSpeed,
+          averageSpeed: speed.averageSpeed,
+          peakSpeed: speed.peakSpeed,
           etaSeconds: speed.etaSeconds,
           elapsedSeconds: speed.elapsedSeconds,
           archivedFiles: stats.archivedFiles,
@@ -255,10 +261,9 @@ const Uploader = () => {
         // Update ref synchronously so onFileDroppedIn's finally -> publishStats sees new tasks immediately.
         uploadersRef.current = next;
         setUploaders(next);
-        dispatch(openUploadTaskList());
       }
     },
-    [enqueueSnackbar, dispatch, t],
+    [enqueueSnackbar, t],
   );
 
   const uploadManager = useMemo(() => {
@@ -321,9 +326,6 @@ const Uploader = () => {
 
   const selectFile = useCallback(
     (path: string, type = SelectType.File, original?: Base) => {
-      dispatch(openUploadTaskList());
-
-       
       uploadManager
         .select(path, type)
         .then(taskAdded(original))
@@ -331,7 +333,7 @@ const Uploader = () => {
           handleUploaderError(e);
         });
     },
-    [uploadManager, taskAdded, handleUploaderError, dispatch],
+    [uploadManager, taskAdded, handleUploaderError],
   );
 
   const getClipboardFileName = useCallback(
@@ -494,7 +496,6 @@ const Uploader = () => {
         open={showBanner}
         onOpenTaskList={() => dispatch(openUploadTaskList())}
         onDismissSummary={handleDismissSummary}
-        onRetryFailed={handleRetryFailed}
       />
       <TaskList
         progress={totalProgress}

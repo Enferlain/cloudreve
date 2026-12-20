@@ -88,6 +88,8 @@ export interface UploadProgressTotal {
   rapidUploadedSize?: number;
   networkBytes?: number;
   networkSpeed?: number;
+  averageSpeed?: number;
+  peakSpeed?: number;
   etaSeconds?: number | null;
   elapsedSeconds?: number;
   archivedFiles?: number;

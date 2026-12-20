@@ -143,11 +143,15 @@ describe("upload phases, deduplication, speed & ETA", () => {
     const tracker = new UploadSpeedTracker();
     expect(tracker.sample(0, 0, true, 10_000_000)).toEqual({
       networkSpeed: 0,
+      averageSpeed: 0,
+      peakSpeed: 0,
       etaSeconds: null,
       elapsedSeconds: 0,
     });
     expect(tracker.sample(2000, statsAllDedup.networkBytes, true, 5_000_000)).toEqual({
       networkSpeed: 0,
+      averageSpeed: 0,
+      peakSpeed: 0,
       etaSeconds: null,
       elapsedSeconds: 2,
     });
@@ -163,11 +167,17 @@ describe("upload phases, deduplication, speed & ETA", () => {
     tracker.sample(1000, 0, true, 10_000_000);
     const s = tracker.sample(2000, 2_000_000, true, 4_000_000);
     expect(s.networkSpeed).toBe(2_000_000);
+    expect(s.averageSpeed).toBe(2_000_000);
+    expect(s.peakSpeed).toBe(2_000_000);
     expect(s.etaSeconds).toBe(2);
 
-    // ETA & speed suppressed when finalizing or paused.
-    expect(tracker.sample(3000, 2_000_000, false, 4_000_000).etaSeconds).toBeNull();
-    expect(tracker.sample(3000, 2_000_000, false, 4_000_000).networkSpeed).toBe(0);
+    // ETA & speed suppressed when finalizing/paused, while elapsed freezes on settled.
+    const settled = tracker.sample(3000, 2_000_000, false, 0, true);
+    expect(settled.etaSeconds).toBeNull();
+    expect(settled.networkSpeed).toBe(0);
+    expect(settled.elapsedSeconds).toBe(2);
+    expect(settled.peakSpeed).toBe(2_000_000);
+    expect(tracker.sample(9000, 2_000_000, false, 0, true).elapsedSeconds).toBe(2);
   });
 
   it("compacts finished and canceled tasks while preserving exact aggregate totals and unresolved tasks", () => {
