@@ -2,10 +2,15 @@ package inventory
 
 import (
 	"context"
+	stdsql "database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"testing"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/cloudreve/Cloudreve/v4/ent"
 
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
@@ -23,9 +28,14 @@ func TestTypedDatabaseErrorClassification(t *testing.T) {
 	db, _, _ := openTestSQLiteWAL(t, 2)
 	_ = db
 	var busyErr error
-	// Trigger a real typed *sqlite.Error via SQLITE_BUSY_SNAPSHOT.
+	// Trigger a real typed *sqlite.Error via SQLITE_BUSY_SNAPSHOT on explicit deferred mode.
 	ctx := context.Background()
-	client, rawDB, _ := openTestSQLiteWAL(t, 2)
+	rawDB, err := stdsql.Open("sqlite3", t.TempDir()+"/snap.db?_txlock=deferred")
+	require.NoError(t, err)
+	configureDBPool(rawDB, conf.SQLiteDB, 2, 2)
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, rawDB)))
+	defer client.Close()
+	require.NoError(t, client.Schema.Create(ctx))
 	u, _, _ := seedReliabilityFixture(t, client)
 	tx1, err := rawDB.BeginTx(ctx, nil)
 	require.NoError(t, err)

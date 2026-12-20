@@ -229,19 +229,54 @@ type sqlite3DriverConn interface {
 	Exec(string, []driver.Value) (driver.Result, error)
 }
 
+const (
+	sqliteBusyTimeoutMS     = 10000
+	sqliteWALAutoCheckpoint = 4000   // ~16 MiB at 4 KiB page size
+	sqliteCacheSizeKiB      = -16384 // ~16 MiB page cache per connection
+)
+
+// ensureSQLiteTxLock appends _txlock=immediate to a SQLite DSN when the caller
+// has not specified _txlock explicitly. Under modernc.org/sqlite, non-read-only
+// BeginTx calls then execute BEGIN IMMEDIATE, honoring busy_timeout instead of
+// failing immediately with SQLITE_BUSY_SNAPSHOT (517) on read-to-write upgrades.
+// Read-only transactions and plain SELECT queries remain concurrent under WAL.
+func ensureSQLiteTxLock(name string) string {
+	if name == ":memory:" {
+		return name
+	}
+	idx := strings.IndexByte(name, '?')
+	if idx < 0 {
+		return name + "?_txlock=immediate"
+	}
+	for _, p := range strings.Split(name[idx+1:], "&") {
+		if strings.HasPrefix(strings.ToLower(p), "_txlock=") {
+			return name
+		}
+	}
+	sep := "&"
+	if strings.HasSuffix(name, "?") || strings.HasSuffix(name, "&") {
+		sep = ""
+	}
+	return name + sep + "_txlock=immediate"
+}
+
 func (d sqlite3Driver) Open(name string) (conn driver.Conn, err error) {
-	conn, err = d.Driver.Open(name)
+	conn, err = d.Driver.Open(ensureSQLiteTxLock(name))
 	if err != nil {
 		return
 	}
-	// WAL lets readers coexist with the writer; busy_timeout makes a brief
-	// lock wait instead of failing instantly with SQLITE_BUSY (#2917).
+	// Set busy_timeout BEFORE journal_mode so even opening a fresh pooled
+	// connection during contention waits instead of failing immediately.
+	// WAL lets readers coexist with the writer; larger autocheckpoint and page
+	// cache reduce checkpoint thrashing and B-tree page reloads on bulk writes.
 	for _, pragma := range []string{
+		fmt.Sprintf("PRAGMA busy_timeout = %d;", sqliteBusyTimeoutMS),
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
-		"PRAGMA busy_timeout = 5000;",
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA temp_store = MEMORY;",
+		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d;", sqliteWALAutoCheckpoint),
+		fmt.Sprintf("PRAGMA cache_size = %d;", sqliteCacheSizeKiB),
 	} {
 		if _, err = conn.(sqlite3DriverConn).Exec(pragma, nil); err != nil {
 			_ = conn.Close()

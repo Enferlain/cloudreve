@@ -4,6 +4,7 @@ import (
 	"context"
 	rawsql "database/sql"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,16 +20,22 @@ func TestSQLiteDriverPragmas(t *testing.T) {
 	defer db.Close()
 
 	var (
-		journalMode string
-		busyTimeout int
-		foreignKeys int
+		journalMode      string
+		busyTimeout      int
+		foreignKeys      int
+		walAutocheckpoint int
+		cacheSize        int
 	)
 	require.NoError(t, db.QueryRow("PRAGMA journal_mode").Scan(&journalMode))
 	require.Equal(t, "wal", journalMode)
 	require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-	require.Equal(t, 5000, busyTimeout)
+	require.Equal(t, sqliteBusyTimeoutMS, busyTimeout)
 	require.NoError(t, db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys))
 	require.Equal(t, 1, foreignKeys)
+	require.NoError(t, db.QueryRow("PRAGMA wal_autocheckpoint").Scan(&walAutocheckpoint))
+	require.Equal(t, sqliteWALAutoCheckpoint, walAutocheckpoint)
+	require.NoError(t, db.QueryRow("PRAGMA cache_size").Scan(&cacheSize))
+	require.Equal(t, sqliteCacheSizeKiB, cacheSize)
 }
 
 // Regression for cloudreve/cloudreve#3608: with the old single-connection
@@ -60,4 +67,61 @@ func TestSQLitePoolReadsDuringHeldTx(t *testing.T) {
 	var n int
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM t").Scan(&n))
 	require.Equal(t, 0, n)
+}
+
+func TestEnsureSQLiteTxLock(t *testing.T) {
+	require.Equal(t, ":memory:", ensureSQLiteTxLock(":memory:"))
+	require.Equal(t, "app.db?_txlock=immediate", ensureSQLiteTxLock("app.db"))
+	require.Equal(t, "app.db?_fk=1&_txlock=immediate", ensureSQLiteTxLock("app.db?_fk=1"))
+	require.Equal(t, "app.db?_txlock=deferred", ensureSQLiteTxLock("app.db?_txlock=deferred"))
+	require.Equal(t, "file:mem?mode=memory&cache=shared&_txlock=immediate", ensureSQLiteTxLock("file:mem?mode=memory&cache=shared"))
+	require.Equal(t, "app.db?_txlock=immediate", ensureSQLiteTxLock("app.db?"))
+}
+
+func BenchmarkSQLiteContention(b *testing.B) {
+	for _, mode := range []string{"deferred", "immediate"} {
+		b.Run(mode, func(b *testing.B) {
+			ctx := context.Background()
+			dbPath := filepath.Join(b.TempDir(), "bench.db")
+			db, err := rawsql.Open("sqlite3", dbPath+"?_txlock="+mode)
+			require.NoError(b, err)
+			defer db.Close()
+			configureDBPool(db, conf.SQLiteDB, sqliteMaxOpenConns, sqliteMaxOpenConns)
+			_, err = db.ExecContext(ctx, "CREATE TABLE counters (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+			require.NoError(b, err)
+			_, err = db.ExecContext(ctx, "INSERT INTO counters (id, v) VALUES (1, 0)")
+			require.NoError(b, err)
+
+			var busy, ok atomic.Int64
+			b.ResetTimer()
+			b.SetParallelism(4)
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					tx, berr := db.BeginTx(ctx, nil)
+					if berr != nil {
+						busy.Add(1)
+						continue
+					}
+					var v int64
+					if qerr := tx.QueryRowContext(ctx, "SELECT v FROM counters WHERE id = 1").Scan(&v); qerr != nil {
+						_ = tx.Rollback()
+						busy.Add(1)
+						continue
+					}
+					if _, uerr := tx.ExecContext(ctx, "UPDATE counters SET v = ? WHERE id = 1", v+1); uerr != nil {
+						_ = tx.Rollback()
+						busy.Add(1)
+						continue
+					}
+					if cerr := tx.Commit(); cerr != nil {
+						busy.Add(1)
+						continue
+					}
+					ok.Add(1)
+				}
+			})
+			b.ReportMetric(float64(busy.Load()), "busy_errs")
+			b.ReportMetric(float64(ok.Load()), "committed")
+		})
+	}
 }

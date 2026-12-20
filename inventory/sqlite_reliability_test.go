@@ -68,45 +68,83 @@ func isSQLiteBusyErr(err error) bool {
 	return IsSQLiteBusy(err)
 }
 
-// Reproduces finding #1a: DEFERRED transactions (used by database/sql default
-// BeginTx / ent.Client.Tx) that read before writing fail IMMEDIATELY with
-// SQLITE_BUSY without waiting for PRAGMA busy_timeout = 5000 when another
-// connection commits a write after the reader's snapshot was taken.
+// Regression for Stage 3: default sqlite3 driver now uses _txlock=immediate so
+// concurrent read-before-write transactions serialize via busy_timeout instead
+// of failing immediately with SQLITE_BUSY_SNAPSHOT (517). Explicit
+// _txlock=deferred is still tested to confirm why IMMEDIATE is required.
 func TestRepro_SQLiteDeferredReadUpgradeIgnoresBusyTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// 1. Explicit _txlock=deferred still reproduces instant SQLITE_BUSY_SNAPSHOT.
+	defPath := filepath.Join(t.TempDir(), "deferred.db")
+	defDB, err := stdsql.Open("sqlite3", defPath+"?_txlock=deferred")
+	require.NoError(t, err)
+	defer defDB.Close()
+	configureDBPool(defDB, conf.SQLiteDB, sqliteMaxOpenConns, sqliteMaxOpenConns)
+	defClient := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, defDB)))
+	defer defClient.Close()
+	require.NoError(t, defClient.Schema.Create(ctx))
+	du, _, _ := seedReliabilityFixture(t, defClient)
+
+	dtx1, err := defDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer dtx1.Rollback()
+	dtx2, err := defDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer dtx2.Rollback()
+	var ds1, ds2 int64
+	require.NoError(t, dtx1.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", du.ID).Scan(&ds1))
+	require.NoError(t, dtx2.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", du.ID).Scan(&ds2))
+	_, err = dtx1.ExecContext(ctx, "UPDATE users SET storage = storage + 100 WHERE id = ?", du.ID)
+	require.NoError(t, err)
+	require.NoError(t, dtx1.Commit())
+	start := time.Now()
+	_, err = dtx2.ExecContext(ctx, "UPDATE users SET storage = storage + 200 WHERE id = ?", du.ID)
+	elapsed := time.Since(start)
+	require.True(t, IsSQLiteSnapshotBusy(err), "explicit deferred tx should hit SQLITE_BUSY_SNAPSHOT, got: %v", err)
+	require.Less(t, elapsed, 500*time.Millisecond)
+	t.Logf("explicit _txlock=deferred failed in %v: %v", elapsed, err)
+
+	// 2. Default sqlite3 driver uses _txlock=immediate: tx2 waits cleanly and commits.
 	client, db, _ := openTestSQLiteWAL(t, sqliteMaxOpenConns)
 	u, _, _ := seedReliabilityFixture(t, client)
 
 	tx1, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer tx1.Rollback()
-
-	tx2, err := db.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	defer tx2.Rollback()
-
-	// Both transactions acquire a read snapshot BEFORE writing.
-	var s1, s2 int64
+	var s1 int64
 	require.NoError(t, tx1.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", u.ID).Scan(&s1))
-	require.NoError(t, tx2.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", u.ID).Scan(&s2))
 
-	// tx1 upgrades to a write lock and commits.
+	tx2Done := make(chan error, 1)
+	go func() {
+		tx2, berr := db.BeginTx(ctx, nil)
+		if berr != nil {
+			tx2Done <- berr
+			return
+		}
+		defer tx2.Rollback()
+		var s2 int64
+		if qerr := tx2.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", u.ID).Scan(&s2); qerr != nil {
+			tx2Done <- qerr
+			return
+		}
+		if _, uerr := tx2.ExecContext(ctx, "UPDATE users SET storage = storage + 200 WHERE id = ?", u.ID); uerr != nil {
+			tx2Done <- uerr
+			return
+		}
+		tx2Done <- tx2.Commit()
+	}()
+
+	time.Sleep(50 * time.Millisecond)
 	_, err = tx1.ExecContext(ctx, "UPDATE users SET storage = storage + 100 WHERE id = ?", u.ID)
 	require.NoError(t, err)
 	require.NoError(t, tx1.Commit())
+	require.NoError(t, <-tx2Done)
 
-	// tx2 now tries to upgrade its stale read snapshot to a write lock.
-	// SQLite returns SQLITE_BUSY immediately (0ms), completely ignoring busy_timeout=5000.
-	start := time.Now()
-	_, err = tx2.ExecContext(ctx, "UPDATE users SET storage = storage + 200 WHERE id = ?", u.ID)
-	elapsed := time.Since(start)
-
-	require.Error(t, err)
-	require.True(t, isSQLiteBusyErr(err), "expected SQLITE_BUSY, got: %v", err)
-	require.Less(t, elapsed, 500*time.Millisecond, "deferred read-to-write upgrade should fail without waiting busy_timeout=5000ms")
-	t.Logf("deferred read-to-write upgrade failed in %v (busy_timeout=5000ms): %v", elapsed, err)
+	var finalStorage int64
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT storage FROM users WHERE id = ?", u.ID).Scan(&finalStorage))
+	require.EqualValues(t, 300, finalStorage)
 }
 
 // Reproduces finding #1b & #5: Opening a new pooled connection runs
@@ -355,10 +393,13 @@ func TestRepro_SQLiteBulkMediaMetaContentionAndWALAmplification(t *testing.T) {
 	t.Logf("storage footprint: logical_meta_payload=%dB db_file=%dB wal_file=%dB peak_wal=%dB",
 		logicalPayloadBytes, dbSize, walSize, peakWALBytes.Load())
 
-	// Under 30 concurrent DEFERRED read-then-write transactions,
-	// SQLITE_BUSY_SNAPSHOT (517) reproduces deterministically.
-	require.Greater(t, busyMetaWrites.Load(), int64(0),
-		"expected SQLITE_BUSY on concurrent DEFERRED read-before-write metadata transactions")
+	// Regression for Stage 3: with _txlock=immediate, 30 concurrent
+	// read-before-write metadata workers complete with ZERO SQLITE_BUSY errors.
+	require.Zero(t, busyTaskUpdates.Load(), "expected zero SQLITE_BUSY on task updates")
+	require.Zero(t, busyMetaWrites.Load(), "expected zero SQLITE_BUSY on read-before-write metadata transactions")
+	require.Zero(t, busyStorageDiffs.Load(), "expected zero SQLITE_BUSY on storage accounting")
+	require.Zero(t, otherErrors.Load())
+	require.EqualValues(t, numFiles*4, totalTxCommitted.Load())
 }
 
 // Companion measurement: write-first UpsertMetadata transactions (matching
