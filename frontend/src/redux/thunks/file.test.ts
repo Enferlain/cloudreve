@@ -6,7 +6,7 @@ const enqueueSnackbarMock = vi.fn();
 const closeSnackbarMock = vi.fn();
 const sendMoveFileMock = vi.fn();
 const sendRestoreFileMock = vi.fn();
-const refreshFileListMock = vi.fn(() => ({ type: "REFRESH" }));
+const refreshFileListMock = vi.fn((_index?: number) => ({ type: "REFRESH" }));
 const setFileListMock = vi.fn((payload: unknown) => ({ type: "SET_FILE_LIST", payload }));
 const removeTreeCacheMock = vi.fn((payload: unknown) => ({ type: "REMOVE_TREE_CACHE", payload }));
 const clearSelectedMock = vi.fn((payload: unknown) => ({ type: "CLEAR_SELECTED", payload }));
@@ -110,7 +110,7 @@ vi.mock("./download.ts", () => ({
 }));
 vi.mock("./filemanager.ts", () => ({
   navigateToPath: vi.fn(),
-  refreshFileList: (...args: unknown[]) => refreshFileListMock(...args),
+  refreshFileList: (index?: number) => refreshFileListMock(index),
   updateUserCapacity: vi.fn(),
 }));
 vi.mock("./share.ts", () => ({
@@ -127,9 +127,6 @@ vi.mock("./dialog.ts", () => ({
 vi.mock("./site.ts", () => ({
   loadSiteConfig: vi.fn(),
   longRunningTaskWithSnackbar: (p: Promise<unknown>) => p,
-}));
-vi.mock("./index.ts", () => ({
-  processFileListDiff: (...args: unknown[]) => processFileListDiffMock(...args),
 }));
 vi.mock("../store.ts", () => ({}));
 vi.mock("./session.ts", () => ({
@@ -191,11 +188,11 @@ describe("moveFiles & restoreFile truthful batch reporting", () => {
     ];
     const partialErr = new AppError({
       data: null,
-      code: Code.ParamErr,
+      code: Code.BatchOperationNotFullyCompleted,
       msg: "partial",
       aggregated_error: {
         "cloudreve://my/src/skip.txt": { data: null, code: Code.ObjectExist, msg: "exists" },
-        "cloudreve://my/src/fail.txt": { data: null, code: Code.IOFailed, msg: "io error" },
+        "cloudreve://my/src/fail.txt": { data: null, code: Code.LockConflict, msg: "io error" },
       },
     });
     sendMoveFileMock.mockRejectedValueOnce(partialErr);
@@ -234,7 +231,7 @@ describe("moveFiles & restoreFile truthful batch reporting", () => {
   it("does not refresh file list when copy fails completely", async () => {
     const src = [makeFile(1, "cloudreve://my/src/a.txt")];
     sendMoveFileMock.mockRejectedValueOnce(
-      new AppError({ data: null, code: Code.InsufficientCapacity, msg: "quota" }),
+      new AppError({ data: null, code: 40014, msg: "quota" }),
     );
 
     const { dispatch, getState } = makeDispatchAndState(src, "cloudreve://my/dst");
@@ -252,7 +249,7 @@ describe("moveFiles & restoreFile truthful batch reporting", () => {
     sendRestoreFileMock.mockRejectedValueOnce(
       new AppError({
         data: null,
-        code: Code.ParamErr,
+        code: Code.BatchOperationNotFullyCompleted,
         msg: "partial",
         aggregated_error: {
           "cloudreve://trash/conflict.txt": { data: null, code: Code.ObjectExist, msg: "conflict" },

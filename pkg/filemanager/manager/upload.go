@@ -246,7 +246,7 @@ func (m *manager) postProcessRapidUpload(ctx context.Context, session *fs.Upload
 	)
 	for attempt := 0; attempt < 3; attempt++ {
 		file, err = m.fs.Get(ctx, session.Props.Uri, dbfs.WithFileEntities())
-		if err == nil || !inventory.IsTransientDBError(err) {
+		if err == nil || !inventory.IsTransientDBError(err) || attempt == 2 {
 			break
 		}
 		select {
@@ -518,6 +518,11 @@ func (m *manager) releaseUploadFinalization(session *fs.UploadSession) {
 	}
 	fresh, ok := raw.(fs.UploadSession)
 	if !ok || fresh.Completed || !fresh.Finalizing {
+		return
+	}
+	// Only release the lease we actually hold; if another worker reclaimed a
+	// stalled lease with a newer FinalizingAt, leave its claim intact.
+	if !session.FinalizingAt.IsZero() && !fresh.FinalizingAt.Equal(session.FinalizingAt) {
 		return
 	}
 	fresh.Finalizing = false

@@ -66,6 +66,14 @@ const resumePolicy = [
 ];
 const deleteUploadSessionDelay = 500;
 
+let cachedStorePromise: Promise<typeof import("../../../../redux/store.ts")> | undefined;
+function loadStoreModule() {
+  if (!cachedStorePromise) {
+    cachedStorePromise = import("../../../../redux/store.ts");
+  }
+  return cachedStorePromise;
+}
+
 export const uploadPromisePool: {
   [key: string]: {
     resolve: (value: Task | PromiseLike<Task>) => void;
@@ -158,8 +166,10 @@ export default abstract class Base {
     // both resume verification and (for unencrypted policies when dedup is
     // enabled) server-side dedup. Never reuse a cached session without an
     // exact full-content SHA-256 match.
-    const { store } = await import("../../../../redux/store.ts");
-    const dedupEnabled = !!store.getState().siteConfig.basic.config.upload_dedup && !this.task.policy.encryption;
+    // Cache lazy redux store lookup once to avoid per-file dynamic import overhead
+    // in large (90k+) batches while still breaking the static import cycle.
+    const storeMod = await loadStoreModule();
+    const dedupEnabled = !!storeMod.store.getState().siteConfig.basic.config.upload_dedup && !this.task.policy.encryption;
     const isResumable = cachedInfo != null || resumePolicy.includes(this.task.policy.type);
     let sourceSha256: string | undefined;
     if (dedupEnabled || isResumable) {

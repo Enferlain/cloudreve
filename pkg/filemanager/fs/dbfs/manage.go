@@ -684,17 +684,15 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
 		}
 
-		// For copies with a finite quota, lock the destination owner's users row
-		// as the very first write in the transaction (matching PrepareUpload's
-		// lock order) so concurrent copies/uploads serialize on PostgreSQL READ
-		// COMMITTED without deadlocks.
+		// For copies, always lock the destination owner's users row as the very
+		// first write in the transaction (matching PrepareUpload's lock order)
+		// so concurrent copies/uploads serialize on PostgreSQL READ COMMITTED
+		// without deadlocks even when quota is unlimited.
 		if isCopy && f.userClient != nil {
-			if dstCap, capErr := f.Capacity(txCtx, destination.Owner()); capErr == nil && dstCap.Total > 0 {
-				txUc, _ := inventory.InheritTx(txCtx, f.userClient)
-				if lockErr := txUc.LockStorage(txCtx, destination.OwnerID()); lockErr != nil {
-					_ = inventory.Rollback(tx)
-					return nil, serializer.NewError(serializer.CodeDBError, "Failed to lock destination owner storage", lockErr)
-				}
+			txUc, _ := inventory.InheritTx(txCtx, f.userClient)
+			if lockErr := txUc.LockStorage(txCtx, destination.OwnerID()); lockErr != nil {
+				_ = inventory.Rollback(tx)
+				return nil, serializer.NewError(serializer.CodeDBError, "Failed to lock destination owner storage", lockErr)
 			}
 		}
 

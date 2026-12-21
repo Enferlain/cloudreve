@@ -237,3 +237,55 @@ func TestOnUploadFailedStatelessNilProps(t *testing.T) {
 		m.OnUploadFailed(context.Background(), nil)
 	})
 }
+
+func TestReleaseUploadFinalizationChecksLeaseOwner(t *testing.T) {
+	ctx := context.Background()
+	kv := cache.NewMemoStore("", logging.NewConsoleLogger(logging.LevelError))
+	m := &manager{kv: kv}
+
+	s1 := fs.UploadSession{
+		Props: &fs.UploadProps{
+			UploadSessionID: "lease-owner-test",
+			Size:            100,
+			ExpireAt:        time.Now().Add(time.Hour),
+		},
+		ChunkSize: 100,
+	}
+	require.NoError(t, kv.Set(UploadSessionCachePrefix+s1.Props.UploadSessionID, s1, 3600))
+
+	// Worker A claims finalization.
+	wonA, err := m.MarkChunkUploaded(ctx, &s1, 0)
+	require.NoError(t, err)
+	require.True(t, wonA)
+	require.False(t, s1.FinalizingAt.IsZero())
+
+	// Simulate lease expiry and Worker B reclaiming finalization.
+	raw, ok := kv.Get(UploadSessionCachePrefix + s1.Props.UploadSessionID)
+	require.True(t, ok)
+	expired := raw.(fs.UploadSession)
+	expired.FinalizingAt = time.Now().Add(-10 * time.Minute)
+	require.NoError(t, kv.Set(UploadSessionCachePrefix+s1.Props.UploadSessionID, expired, 3600))
+
+	s2 := s1
+	s2.FinalizingAt = time.Time{}
+	wonB, err := m.MarkChunkUploaded(ctx, &s2, 0)
+	require.NoError(t, err)
+	require.True(t, wonB)
+	require.False(t, s2.FinalizingAt.Equal(s1.FinalizingAt))
+
+	// Stalled Worker A fails and calls releaseUploadFinalization: MUST NOT clear Worker B's lease.
+	m.releaseUploadFinalization(&s1)
+	afterA, ok := kv.Get(UploadSessionCachePrefix + s1.Props.UploadSessionID)
+	require.True(t, ok)
+	cur := afterA.(fs.UploadSession)
+	require.True(t, cur.Finalizing)
+	require.True(t, cur.FinalizingAt.Equal(s2.FinalizingAt))
+
+	// Worker B fails and calls releaseUploadFinalization: MUST clear its own lease.
+	m.releaseUploadFinalization(&s2)
+	afterB, ok := kv.Get(UploadSessionCachePrefix + s1.Props.UploadSessionID)
+	require.True(t, ok)
+	cur = afterB.(fs.UploadSession)
+	require.False(t, cur.Finalizing)
+	require.True(t, cur.FinalizingAt.IsZero())
+}
