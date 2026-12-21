@@ -249,16 +249,8 @@ func TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete(t *testing.
 	u, _, f := dedupUploadFixture(t, client, "owner", 1<<40)
 	ctx = context.WithValue(ctx, inventory.UserCtx{}, u)
 
-	// Pre-create distinct destination folders so single-connection SQLite
-	// FK enforcement works cleanly (DBFS.PrepareUpload holds a tx while
-	// chained folder creation calls non-tx f.fileClient.QueryMetadata).
-	for _, dir := range []string{"dirA", "dirB", "dirC"} {
-		dirURI, err := fs.NewUriFromString(fs.NewMyUri(hashid.EncodeUserID(f.hasher, u.ID)) + "/" + dir)
-		require.NoError(t, err)
-		_, err = f.Create(ctx, dirURI, types.FileTypeFolder)
-		require.NoError(t, err)
-	}
-
+	// Note: dirA/dirB/dirC do NOT exist yet — exercises chained folder creation
+	// inside PrepareUpload's transaction on single-connection SQLite without deadlock.
 	tsA := time.Date(2020, 1, 10, 8, 0, 0, 0, time.UTC)
 	tsB := time.Date(2023, 7, 20, 14, 30, 0, 0, time.UTC)
 	tsC := time.Date(2025, 11, 5, 22, 15, 45, 0, time.UTC)
@@ -355,4 +347,26 @@ func TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete(t *testing.
 	require.Equal(t, entityID, stale[0].ID())
 	require.Equal(t, 0, client.Entity.GetX(ctx, entityID).ReferenceCount)
 	require.Equal(t, int64(0), client.User.GetX(ctx, u.ID).Storage)
+}
+
+func TestPrepareUploadRapidSkipsFullPolicyCapacity(t *testing.T) {
+	client := enttest.Open(t, "sqlite3", "file:"+t.Name()+"?mode=memory&cache=shared")
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	ctx := context.Background()
+
+	u, p, f := dedupUploadFixture(t, client, "owner", 1<<40)
+	// Cap policy at exactly 1024 bytes and fill it with one completed entity.
+	client.StoragePolicy.UpdateOne(p).SetSettings(&types.PolicySetting{MaxTotalSize: 1024}).ExecX(ctx)
+	seedCompletedEntity(t, client, u, p, dedupTestHash, 1024)
+
+	// Rapid upload of identical content writes 0 new physical bytes -> succeeds.
+	rapidReq := uploadReq(t, f.hasher, u, "rapid-full.txt", 1024, dedupTestHash)
+	s, err := f.PrepareUpload(ctx, rapidReq)
+	require.NoError(t, err)
+	require.True(t, s.Props.RapidUploaded)
+
+	// Non-rapid upload of 1024 new bytes -> rejected by policy capacity.
+	normalReq := uploadReq(t, f.hasher, u, "new-full.txt", 1024, "")
+	_, err = f.PrepareUpload(ctx, normalReq)
+	require.ErrorIs(t, err, fs.ErrInsufficientCapacity)
 }

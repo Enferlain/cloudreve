@@ -879,9 +879,10 @@ func (f *DBFS) pickPolicy(ctx context.Context, file *File, owner *ent.User, allo
 	// no longer usable, the preference is ignored rather than inherited from
 	// a further ancestor. Ancestor metadata may not be eager-loaded, so each
 	// level is loaded lazily until a marker is found.
+	fc, _ := inventory.InheritTx(ctx, f.fileClient)
 	for _, ancestor := range file.AncestorsChain() {
 		if _, err := ancestor.Model.Edges.MetadataOrErr(); err != nil {
-			if err := f.fileClient.QueryMetadata(ctx, ancestor.Model); err != nil {
+			if err := fc.QueryMetadata(ctx, ancestor.Model); err != nil {
 				continue
 			}
 		}
@@ -921,11 +922,12 @@ func (f *DBFS) pickPolicy(ctx context.Context, file *File, owner *ent.User, allo
 func (f *DBFS) pickByFreeCapacity(ctx context.Context, allowed []*ent.StoragePolicy, size int64) *ent.StoragePolicy {
 	var best *ent.StoragePolicy
 	bestFree := int64(-1)
+	fc, _ := inventory.InheritTx(ctx, f.fileClient)
 	for _, p := range allowed {
 		if p.Settings == nil || p.Settings.MaxTotalSize <= 0 || p.Status == storagepolicy.StatusSuspended {
 			continue
 		}
-		_, used, err := f.fileClient.CountEntityByStoragePolicyID(ctx, p.ID)
+		_, used, err := fc.CountEntityByStoragePolicyID(ctx, p.ID)
 		if err != nil {
 			f.l.Warning("Failed to weigh storage policy %d usage: %s", p.ID, err)
 			continue

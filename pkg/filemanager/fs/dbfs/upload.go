@@ -156,10 +156,27 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		return nil, serializer.NewError(serializer.CodePolicyNotAllowed, "Storage policy is suspended", nil)
 	}
 
-	// When the preferred policy has no headroom, spill into its overflow
-	// chain before any rule validation so constraints apply to the policy
-	// the entity will actually land on.
-	if policy.Settings.OverflowPolicyID != 0 {
+	// Rapid upload check before physical policy capacity / overflow spillover:
+	// when the uploader asserted a content hash and a completed unencrypted
+	// identical entity already exists within the configured dedup scope, no new
+	// physical bytes are written. Encrypted policies never participate in dedup.
+	var rapidEntity *ent.Entity
+	if !fileExisted && req.ImportFrom == nil && req.Props.Hash != "" &&
+		!policy.Settings.Encryption {
+		if scope := f.settingClient.DBFS(ctx).DedupScope; scope != "off" {
+			candidate, err := f.fileClient.FindEntityByHash(ctx, req.Props.Hash, req.Props.Size, ancestor.Owner().ID, scope == "global")
+			if err != nil && !ent.IsNotFound(err) {
+				return nil, serializer.NewError(serializer.CodeDBError, "Failed to query dedup entity", err)
+			} else if err == nil {
+				rapidEntity = candidate
+			}
+		}
+	}
+
+	// When writing a new blob and the preferred policy has no headroom, spill
+	// into its overflow chain before any rule validation so constraints apply
+	// to the policy the entity will actually land on.
+	if rapidEntity == nil && policy.Settings.OverflowPolicyID != 0 {
 		policy = f.resolveOverflowPolicy(ctx, policy, req.Props.Size)
 	}
 
@@ -167,7 +184,7 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 	var (
 		encryptMetadata *types.EncryptMetadata
 	)
-	if !policy.Settings.Encryption || req.ImportFrom != nil || len(req.Props.EncryptionSupported) == 0 {
+	if rapidEntity != nil || !policy.Settings.Encryption || req.ImportFrom != nil || len(req.Props.EncryptionSupported) == 0 {
 		req.Props.EncryptionSupported = nil
 	} else {
 		res, err := f.generateEncryptMetadata(ctx, req, policy)
@@ -181,8 +198,10 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 	if err := validateNewFile(req.Props.Uri.Name(), req.Props.Size, policy); err != nil {
 		return nil, err
 	}
-	if err := f.validatePolicyCapacity(ctx, req.Props.Size, policy); err != nil {
-		return nil, err
+	if rapidEntity == nil {
+		if err := f.validatePolicyCapacity(ctx, req.Props.Size, policy); err != nil {
+			return nil, err
+		}
 	}
 
 	owner := ancestor.Owner()
@@ -211,23 +230,6 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 				OriginPath:       req.Props.Uri.Path(),
 				CompleteBlobPath: req.Props.SavePath,
 			}))
-		}
-	}
-
-	// Rapid upload: when the uploader asserted a content hash and a
-	// completed unencrypted identical entity already exists within the
-	// configured dedup scope, the file is materialized from that entity and no
-	// transfer happens. Encrypted policies never participate in dedup.
-	var rapidEntity *ent.Entity
-	if !fileExisted && req.ImportFrom == nil && req.Props.Hash != "" &&
-		!policy.Settings.Encryption && encryptMetadata == nil {
-		if scope := f.settingClient.DBFS(ctx).DedupScope; scope != "off" {
-			candidate, err := f.fileClient.FindEntityByHash(ctx, req.Props.Hash, req.Props.Size, ancestor.Owner().ID, scope == "global")
-			if err != nil && !ent.IsNotFound(err) {
-				return nil, serializer.NewError(serializer.CodeDBError, "Failed to query dedup entity", err)
-			} else if err == nil {
-				rapidEntity = candidate
-			}
 		}
 	}
 
