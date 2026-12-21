@@ -22,6 +22,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/workflows"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
+	"github.com/cloudreve/Cloudreve/v4/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -114,4 +115,43 @@ func TestRunVerifyHashesCLI(t *testing.T) {
 	after := client.Entity.GetX(ctx, goodEnt.ID)
 	require.False(t, after.Props.HashVerified)
 	require.Equal(t, goodHash, after.Hash)
+}
+
+func TestExecuteVerifyHashesPreservesCachePersistAndInitializesDB(t *testing.T) {
+	oldW := util.UseWorkingDir
+	util.UseWorkingDir = true
+	t.Cleanup(func() { util.UseWorkingDir = oldW })
+
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, "data"), 0o755))
+	persistFile := filepath.Join(workDir, "data", cache.DefaultCacheFile)
+	require.NoError(t, os.WriteFile(persistFile, []byte("sentinel-cache"), 0o600))
+
+	dbFile := filepath.Join(workDir, "cloudreve.db")
+	iniPath := filepath.Join(workDir, "conf.ini")
+	ini := "[System]\nMode = master\n[Database]\nType = sqlite\nDBFile = " + filepath.ToSlash(dbFile) + "\n"
+	require.NoError(t, os.WriteFile(iniPath, []byte(ini), 0o600))
+
+	origConf := confPath
+	origPolicy := verifyHashPolicyID
+	origApply := verifyHashApply
+	origJSON := verifyHashJSON
+	t.Cleanup(func() {
+		confPath = origConf
+		verifyHashPolicyID = origPolicy
+		verifyHashApply = origApply
+		verifyHashJSON = origJSON
+	})
+	confPath = iniPath
+	verifyHashPolicyID = 1
+	verifyHashApply = false
+	verifyHashJSON = true
+
+	// Must not panic in applyPatches("") and must leave data/cache_persist.bin intact.
+	code := executeVerifyHashes()
+	require.Equal(t, 0, code)
+	gotCache, err := os.ReadFile(persistFile)
+	require.NoError(t, err, "verify-hashes must never delete server data/cache_persist.bin")
+	require.Equal(t, []byte("sentinel-cache"), gotCache)
 }

@@ -284,10 +284,6 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 			continue
 		}
 
-		m.state.Cursor = e.ID
-		m.state.Scanned++
-		atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
-
 		expectedHash := strings.ToLower(e.Hash)
 		wasVerified := e.Props != nil && e.Props.HashVerified
 		if actualSize != e.Size || actualHash != expectedHash {
@@ -302,6 +298,13 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 				if m.state.MarkVerified {
 					updated, uerr := updateEntityHashVerifiedCAS(ctx, dep, e, false)
 					if uerr != nil {
+						if ctx.Err() != nil {
+							m.ResumeAfter(0)
+							return task.StatusSuspending, nil
+						}
+						m.state.Cursor = e.ID
+						m.state.Scanned++
+						atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 						m.recordIssue(EntityHashMismatch{
 							EntityID:     e.ID,
 							PolicyID:     policy.ID,
@@ -324,6 +327,9 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 					m.state.WouldDemote++
 				}
 			}
+			m.state.Cursor = e.ID
+			m.state.Scanned++
+			atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 			m.recordIssue(EntityHashMismatch{
 				EntityID:     e.ID,
 				PolicyID:     policy.ID,
@@ -341,6 +347,13 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 			if !wasVerified {
 				updated, err := updateEntityHashVerifiedCAS(ctx, dep, e, true)
 				if err != nil {
+					if ctx.Err() != nil {
+						m.ResumeAfter(0)
+						return task.StatusSuspending, nil
+					}
+					m.state.Cursor = e.ID
+					m.state.Scanned++
+					atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 					m.recordIssue(EntityHashMismatch{
 						EntityID:     e.ID,
 						PolicyID:     policy.ID,
@@ -354,6 +367,9 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 					continue
 				}
 				if !updated {
+					m.state.Cursor = e.ID
+					m.state.Scanned++
+					atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 					m.recordIssue(EntityHashMismatch{
 						EntityID:     e.ID,
 						PolicyID:     policy.ID,
@@ -367,8 +383,14 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 					continue
 				}
 			}
+			m.state.Cursor = e.ID
+			m.state.Scanned++
+			atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 			m.state.Verified++
 		} else {
+			m.state.Cursor = e.ID
+			m.state.Scanned++
+			atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 			m.state.WouldVerify++
 		}
 	}
@@ -430,6 +452,18 @@ func (m *EntityHashVerifyTask) recordIssue(issue EntityHashMismatch, isMismatch 
 	}
 }
 
+type hashCtxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c hashCtxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 func streamEntitySHA256(ctx context.Context, d driver.Handler, path string) (string, int64, error) {
 	rc, err := d.Open(ctx, path)
 	if err != nil {
@@ -438,7 +472,7 @@ func streamEntitySHA256(ctx context.Context, d driver.Handler, path string) (str
 	defer rc.Close()
 
 	h := sha256.New()
-	n, err := io.Copy(h, rc)
+	n, err := io.Copy(h, hashCtxReader{ctx: ctx, r: rc})
 	if err != nil {
 		return "", n, err
 	}

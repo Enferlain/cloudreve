@@ -445,6 +445,13 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 				if !ok || s.Props == nil {
 					_ = kv.Delete(manager.UploadSessionCachePrefix, sessionID)
 					_ = kv.Delete("", mapKey)
+				} else if s.Completed {
+					// Already committed — clear only the mapKey pointer and never
+					// invoke OnUploadFailed or overwrite the committed blob.
+					_ = kv.Delete("", mapKey)
+					session = nil
+				} else if s.Finalizing && !manager.CanClaimUploadFinalization(&s, time.Now()) {
+					return http.StatusConflict, errors.New("upload finalization already in progress")
 				} else if s.Props.Size == cr.total {
 					session = &s
 				} else {

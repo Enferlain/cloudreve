@@ -79,6 +79,19 @@ var (
 	uploadCompletedTombstoneTTL         = 5 * time.Minute
 )
 
+func finalizationSessionTTL(expireAt time.Time, finalizing bool) int {
+	ttl := max(1, int(time.Until(expireAt).Seconds()))
+	if finalizing {
+		// Ensure the KV lease never expires mid-verification even if a large
+		// upload crosses its original Props.ExpireAt before the next heartbeat.
+		minLeaseTTL := max(1, int(uploadFinalizationLease.Seconds())+30)
+		if ttl < minLeaseTTL {
+			ttl = minLeaseTTL
+		}
+	}
+	return ttl
+}
+
 // CanClaimUploadFinalization reports whether a caller may safely claim or
 // reclaim the Finalizing lease for s at time now.
 func CanClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
@@ -409,7 +422,7 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 
 	// Persist the updated tracker unconditionally so retries, subsequent
 	// chunks, and completion state survive across requests.
-	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
+	ttl := finalizationSessionTTL(fresh.Props.ExpireAt, fresh.Finalizing)
 	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl); err != nil {
 		return false, fmt.Errorf("failed to persist upload session progress: %w", err)
 	}
@@ -494,7 +507,7 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 		fresh.FinalizingAt = now
 	}
 
-	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
+	ttl := finalizationSessionTTL(fresh.Props.ExpireAt, fresh.Finalizing)
 	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl); err != nil {
 		return false, fmt.Errorf("failed to persist upload session progress: %w", err)
 	}
@@ -570,7 +583,7 @@ func (m *manager) renewUploadFinalization(session *fs.UploadSession) bool {
 		now = fresh.FinalizingAt.Add(time.Nanosecond)
 	}
 	fresh.FinalizingAt = now
-	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
+	ttl := finalizationSessionTTL(fresh.Props.ExpireAt, true)
 	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl); err != nil {
 		return false
 	}
@@ -739,6 +752,11 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 	if ok {
 		sessionTyped := sessionRaw.(fs.UploadSession)
 		session = &sessionTyped
+		// Never cancel, overwrite, or delete storage/tombstones for an upload
+		// that already committed successfully.
+		if session.Completed {
+			return nil
+		}
 	}
 
 	var (
@@ -917,7 +935,7 @@ func (m *manager) Update(ctx context.Context, req *fs.UploadRequest, opts ...fs.
 }
 
 func (m *manager) OnUploadFailed(ctx context.Context, session *fs.UploadSession) {
-	if session == nil {
+	if session == nil || session.Completed {
 		return
 	}
 	ctx = context.WithoutCancel(ctx)

@@ -189,6 +189,12 @@ func (service *UploadService) SlaveUpload(c *gin.Context) error {
 	}
 
 	uploadSession := uploadSessionRaw.(fs.UploadSession)
+	if uploadSession.Completed {
+		return nil
+	}
+	if uploadSession.Finalizing && !manager.CanClaimUploadFinalization(&uploadSession, time.Now()) {
+		return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
+	}
 	uploadSession.Props.ClientSideEncrypted = true
 
 	// Parse and validate chunk index from query

@@ -183,3 +183,30 @@ func TestCompleteUploadAbortsIfLeaseLostMidVerification(t *testing.T) {
 	require.True(t, after.Finalizing)
 	require.True(t, after.FinalizingAt.Equal(newerLeaseTime.Load().(time.Time)))
 }
+
+func TestCompletedTombstoneGuardsCancelFailAndLeaseTTL(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewConsoleLogger(logging.LevelError)
+	kv := cache.NewMemoStore("", logger)
+	m := &manager{kv: kv, l: logger, stateless: true}
+
+	// 1. CancelUploadSession & OnUploadFailed must no-op on Completed tombstone
+	// without deleting the tombstone or touching storage.
+	sess := fs.UploadSession{
+		Completed: true,
+		Props: &fs.UploadProps{
+			UploadSessionID: "done-sess",
+			SavePath:        "/nonexistent/should-never-delete.bin",
+		},
+	}
+	require.NoError(t, kv.Set(UploadSessionCachePrefix+"done-sess", sess, 300))
+	require.NoError(t, m.CancelUploadSession(ctx, nil, "done-sess"))
+	m.OnUploadFailed(ctx, &sess)
+	raw, ok := kv.Get(UploadSessionCachePrefix + "done-sess")
+	require.True(t, ok, "Completed tombstone must not be removed by CancelUploadSession or OnUploadFailed")
+	require.True(t, raw.(fs.UploadSession).Completed)
+
+	// 2. finalizationSessionTTL must keep KV lease alive even past Props.ExpireAt.
+	ttl := finalizationSessionTTL(time.Now().Add(-10*time.Second), true)
+	require.GreaterOrEqual(t, ttl, int(uploadFinalizationLease.Seconds())+30)
+}
