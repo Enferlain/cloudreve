@@ -42,6 +42,7 @@ func mkHashedEntity(client *ent.Client, ctx context.Context, u *ent.User, p *ent
 		SetReferenceCount(1).
 		SetCreatedBy(u.ID).
 		SetStoragePolicyEntities(p.ID).
+		SetProps(&types.EntityProps{HashVerified: true}).
 		SaveX(ctx)
 }
 
@@ -146,6 +147,21 @@ func TestFindEntityByHash(t *testing.T) {
 	found, err = fc.FindEntityByHash(ctx, "dddd", 80, u.ID, false)
 	require.NoError(t, err)
 	require.Equal(t, plain.ID, found.ID)
+
+	// Legacy unverified client-asserted hash (Props nil or HashVerified=false): excluded.
+	client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource("cloudreve/unverified").
+		SetSize(90).
+		SetHash("eeee").
+		SetReferenceCount(1).
+		SetCreatedBy(u.ID).
+		SetStoragePolicyEntities(p.ID).
+		SaveX(ctx)
+	_, err = fc.FindEntityByHash(ctx, "eeee", 90, u.ID, false)
+	require.True(t, ent.IsNotFound(err))
+	_, err = fc.FindEntityByHash(ctx, "eeee", 90, u.ID, true)
+	require.True(t, ent.IsNotFound(err))
 }
 
 func TestCreateFileLinkedEntity(t *testing.T) {

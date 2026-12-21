@@ -120,6 +120,7 @@ func seedCompletedEntity(t *testing.T, client *ent.Client, u *ent.User, p *ent.S
 		SetReferenceCount(1).
 		SetCreatedBy(u.ID).
 		SetStoragePolicyEntities(p.ID).
+		SetProps(&types.EntityProps{HashVerified: true}).
 		SaveX(context.Background())
 }
 
@@ -261,6 +262,9 @@ func TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete(t *testing.
 	sessA, err := f.PrepareUpload(ctx, reqA)
 	require.NoError(t, err)
 	require.False(t, sessA.Props.RapidUploaded)
+	// Direct DBFS CompleteUpload bypasses manager.verifyLocalEntityHash; mark
+	// hash verified here to simulate a server-verified local upload.
+	sessA.Props.HashVerified = true
 	fileA, err := f.CompleteUpload(ctx, sessA)
 	require.NoError(t, err)
 	require.True(t, fileA.UpdatedAt().Equal(tsA), "fileA updated_at = %v, want %v", fileA.UpdatedAt(), tsA)

@@ -648,6 +648,7 @@ func TestConcurrentDedupCopyDeleteAndRecycleGuardPostgres(t *testing.T) {
 		SetReferenceCount(1).
 		SetCreatedBy(user.ID).
 		SetStoragePolicyEntities(policy.ID).
+		SetProps(&types.EntityProps{HashVerified: true}).
 		SetUpdatedAt(origEntTime).
 		SaveX(ctx)
 	seedFile := client.File.Create().

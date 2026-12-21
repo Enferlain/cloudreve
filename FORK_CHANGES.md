@@ -185,6 +185,22 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - `cli/tests/{commands/context.ts,commands/transfers.test.ts,platform/files.test.ts,contract/sdk-http.test.ts}`: Verified with `bun install --frozen-lockfile` + real `@cloudreve/sdk` v1.1.0 (`last_modified` serialized verbatim; `source_created_at` currently dropped by SDK v1.1.0's hardcoded `requestSpec`; `files.info()` preserves provenance via `v.looseObject`).
 - Verified real Windows 11 NTFS timestamp APIs (`SetLastWriteTimeUtc`/`SetCreationTimeUtc`), Windows 7-Zip (`7z.exe` both directions at 100ns precision incl. pre-1970), and Windows `tar.exe` (libarchive unsigned-`0x5455` year-`2106` quirk on pre-1970 documented in `docs/timestamp-reconciliation.md`).
 
+### 16. Everyday-Use Reliability Remediation (Workstreams 1–4)
+- **Workstream 1 — Destructive operation safety (`cloudreve-sdk`):**
+  - `inventory/tx.go`, `pkg/filemanager/fs/fs.go`, `pkg/filemanager/fs/dbfs/manage.go`, `pkg/filemanager/manager/operation.go`: Move conflict resolution inside `acquireByPath` + `inventory.WithTx` (`resolveMoveConflictsTx`), deduplicate lock targets, forbid same-file overwrite (`existing.ID == target.ID()`), abort & roll back immediately if transactional `deleteFiles` fails (no partial descendant deletion commit), refresh owner storage from DB in `copyFiles` netting `PendingStorageDiff`, key `aggregatedError` by caller URI (cross-FS `share`/`shared_with_me` parity), and defer physical blob recycling (`IndexDiff.StaleEntityIDs`) and FTS updates until after commit.
+- **Workstream 2 — Upload integrity & recovery (`cloudreve-d66`, `cloudreve-vs3`, `cloudreve-wjk`):**
+  - `inventory/types/types.go`, `inventory/file_timestamps.go`, `inventory/file.go`: Add `EntityProps.HashVerified`, require it in `FindEntityByHash` (excluding legacy unverified client-asserted hashes by default), and make `UpgradePlaceholder` idempotent on already-upgraded entities.
+  - `pkg/filemanager/fs/fs.go`, `pkg/filemanager/manager/upload.go`, `pkg/filemanager/fs/dbfs/upload.go`: Lowercase `req.Props.Hash` in `PrepareUpload`, stream-verify SHA-256 of local unencrypted uploads in `manager.CompleteUpload` (rejecting mismatches loudly before completion), track `Finalizing`/`Completed` with `releaseUploadFinalization` so retries after failed `CompleteUpload` re-attempt finalization instead of returning a false `200 OK`, and guard `CancelUploadSession` metadata removal to match `sessionID`.
+  - `frontend/src/component/Uploader/core/{types.ts,uploader/base.ts}`: Compute full content SHA-256 for dedup and resumable uploads (kept local-only for encrypted policies) and discard cached resume sessions on missing/mismatched `sourceSha256`.
+- **Workstream 3 — Truthful batch reporting (`cloudreve-gek`, `cloudreve-2b5`):**
+  - `frontend/src/component/Uploader/core/{utils/helper.ts,index.ts}`: Propagate `readEntries`/`entry.file` errors alongside discovered entries (`getAllFileEntriesDetailed`), preserve `emptyDirs` via folder creation, and surface incomplete folder enumeration errors loudly via toast.
+  - `frontend/src/redux/thunks/file.ts`: Handle `AppError.aggregatedError` in `moveFile` and `restoreFile`, refreshing succeeded items only, guarding against spurious `refreshFileList` on failed/canceled copies, and distinguishing succeeded / skipped / failed counts.
+- **Workstream 4 — Permanent regression & family isolation tests (`cloudreve-2bb`):**
+  - `pkg/filemanager/workflows/reliability_pg_test.go`: Live PG 18.7 + local storage tests for same-file overwrite refusal, quota rollback, competing-lock nested folder preservation, trash restore conflict, hash mismatch rejection, legacy unverified entity exclusion, and retryable `Finalizing` recovery.
+  - `service/explorer/family_isolation_test.go`: Service-level multi-user isolation across listing, stat, thumbnail, download URL, copy, direct link creation, private/revoked shares, and owner-scoped dedup.
+  - `frontend/src/component/Uploader/reliability.test.ts`: Tests for `getAllFileEntriesDetailed` error propagation (first-page, mid-stream, file read) and empty directory preservation.
+  - Updated existing test fixtures (`inventory/file_dedup_test.go`, `pkg/filemanager/fs/dbfs/upload_dedup_test.go`, `pkg/filemanager/workflows/lifecycle_pg_test.go`) to mark seeded entities `HashVerified: true` and assert unverified entity exclusion.
+
 ## Rebase Notes
 
 When updating from `upstream/master`:
