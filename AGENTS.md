@@ -4,6 +4,7 @@ Guide for working in this repository (`Enferlain/cloudreve`), a hardened private
 
 - Fork divergence log: [`FORK_CHANGES.md`](FORK_CHANGES.md) — update this whenever adding, modifying, or dropping fork-specific changes.
 - NixOS deployment, hardened `conf.ini`, and backup guide: [`docs/nixos-deployment.md`](docs/nixos-deployment.md).
+- Permanent data-integrity & reliability invariants and upgrade guide: [`docs/reliability-invariants.md`](docs/reliability-invariants.md).
 
 ## Repository Layout
 

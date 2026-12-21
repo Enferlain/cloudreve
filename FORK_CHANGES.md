@@ -201,6 +201,21 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
   - `frontend/src/component/Uploader/reliability.test.ts`: Tests for `getAllFileEntriesDetailed` error propagation (first-page, mid-stream, file read) and empty directory preservation.
   - Updated existing test fixtures (`inventory/file_dedup_test.go`, `pkg/filemanager/fs/dbfs/upload_dedup_test.go`, `pkg/filemanager/workflows/lifecycle_pg_test.go`) to mark seeded entities `HashVerified: true` and assert unverified entity exclusion.
 
+### 17. Reliability Hardening Follow-Up (Crash Recovery, Concurrent Quota, Hash Verification & Invariants)
+- **Upload finalization lease & crash recovery:**
+  - `pkg/filemanager/fs/fs.go`, `pkg/filemanager/manager/upload.go`, `pkg/filemanager/fs/dbfs/upload.go`: Added `FinalizingAt` timestamp + `uploadFinalizationLease` (2m, legacy zero treated as stale) in both `MarkChunkUploaded` and `MarkRangeUploaded` so a crashed/restarted process cannot strand uploads; added post-commit idempotency in `dbfs.CompleteUpload` before `ConfirmLock` so retries after lost HTTP responses return the committed file cleanly instead of `ErrLockExpired`.
+  - `service/explorer/upload.go`, `pkg/webdav/webdav.go`: Return retryable `CodeLockConflict` / HTTP `409 Conflict` when duplicate final chunks/ranges arrive while finalization is still active (never false `200`/`201`); delete WebDAV `mapKey` only after `m.CompleteUpload` succeeds.
+- **Atomic concurrent copy quota:**
+  - `inventory/user.go`, `pkg/filemanager/fs/dbfs/manage.go`: Added `LockStorage` (zero-delta `UPDATE users`) acquired as the first write of copy transactions (matching `PrepareUpload` lock order) and enforced per-batch quota atomically via `tx.ReserveStorage` netting `PendingStorageDiff`, flushing `fc.Copy`'s positive diff immediately into `tx` inside `Walk` so multi-page overwrite copies stay exact under PostgreSQL `READ COMMITTED`.
+- **Resumable local hash verification:**
+  - `pkg/queue/task.go`, `pkg/filemanager/workflows/hash_verify.go`: Added opt-in `EntityHashVerifyTask` (`entity_hash_verify`) streaming local unencrypted version entities in bounded resumable batches (~32 KB buffer, zero SSD temp writes), with dry-run default (`mark_verified: false`), explicit mismatch reporting, and strict refusal to rewrite mismatching hashes or modify file bytes.
+- **Everyday backlog reliability fixes (`cloudreve-es8`, `cloudreve-5ur`, `cloudreve-cwg`, `cloudreve-k4q`):**
+  - `pkg/filemanager/fs/dbfs/upload.go`: Blocked owner-scoped rapid-upload lookup when `f.user.ID != ancestor.Owner().ID` so collaborators uploading into shared folders cannot probe the owner's hashes.
+  - `pkg/filemanager/workflows/relocate.go`: Best-effort delete of partial destination blob if `dstDriver.Put` fails mid-stream.
+  - `inventory/file.go`: Updated in-memory `entity.ReferenceCount--` in `UnlinkEntity` and `RemoveStaleEntities` after successful DB decrement.
+  - `pkg/filemanager/manager/upload.go`: Bounded ctx-aware retry on transient DB errors in `postProcessRapidUpload` and escalated persistent post-process failures to error logs.
+- **Tests & Docs:** Expanded `pkg/filemanager/workflows/reliability_pg_test.go` (concurrent copy quota, overwrite recycle + disk delete, stale `Finalizing` lease + post-commit idempotency for chunk & range uploads, cancelled overwrite quota release, `EntityHashVerifyTask`, shared-folder dedup oracle, `UnlinkEntity` refcount), `frontend/src/component/Uploader/reliability.test.ts` (`Base.run` SHA-256 resume rejection/failure/missing-identity), added `frontend/src/redux/thunks/file.test.ts` (partial `moveFiles`/`restoreFile`, cancel, failed copy), and added `docs/reliability-invariants.md`.
+
 ## Rebase Notes
 
 When updating from `upstream/master`:
