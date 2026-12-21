@@ -99,6 +99,10 @@ type (
 		// ErrInsufficientCapacity when the guard fails (0 rows affected).
 		// Negative size is treated as an unconditional release.
 		ReserveStorage(ctx context.Context, uid int, size int64, maxTotal int64) error
+		// LockStorage acquires a row-level lock on user uid inside an active
+		// transaction (via a zero-delta UPDATE) so concurrent quota checks
+		// serialize cleanly under PostgreSQL READ COMMITTED.
+		LockStorage(ctx context.Context, uid int) error
 		// ReleaseStorage unconditionally subtracts size bytes from user uid's
 		// storage. Used to undo a previous ReserveStorage on failure paths.
 		ReleaseStorage(ctx context.Context, uid int, size int64) error
@@ -500,6 +504,16 @@ func (c *userClient) ReserveStorage(ctx context.Context, uid int, size, maxTotal
 		return ErrInsufficientCapacity
 	}
 	return nil
+}
+
+// LockStorage acquires a row-level lock on user uid inside an active
+// transaction via a no-op storage delta so concurrent quota checks and
+// reservations serialize under PostgreSQL READ COMMITTED.
+func (c *userClient) LockStorage(ctx context.Context, uid int) error {
+	if uid <= 0 {
+		return nil
+	}
+	return c.client.User.Update().Where(user.ID(uid)).AddStorage(0).Exec(ctx)
 }
 
 // ReleaseStorage unconditionally subtracts size bytes from user uid's

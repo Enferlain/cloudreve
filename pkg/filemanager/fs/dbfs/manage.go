@@ -684,6 +684,20 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
 		}
 
+		// For copies with a finite quota, lock the destination owner's users row
+		// as the very first write in the transaction (matching PrepareUpload's
+		// lock order) so concurrent copies/uploads serialize on PostgreSQL READ
+		// COMMITTED without deadlocks.
+		if isCopy && f.userClient != nil {
+			if dstCap, capErr := f.Capacity(txCtx, destination.Owner()); capErr == nil && dstCap.Total > 0 {
+				txUc, _ := inventory.InheritTx(txCtx, f.userClient)
+				if lockErr := txUc.LockStorage(txCtx, destination.OwnerID()); lockErr != nil {
+					_ = inventory.Rollback(tx)
+					return nil, serializer.NewError(serializer.CodeDBError, "Failed to lock destination owner storage", lockErr)
+				}
+			}
+		}
+
 		var (
 			overwrittenFiles []*File
 			overwrittenStale []int
@@ -710,7 +724,7 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 			indexDiffBatch      *fs.IndexDiff
 		)
 		if isCopy {
-			copiedNewTargetsMap, storageDiff, indexDiffBatch, err = f.copyFiles(txCtx, fileNavGroup, destination, fc)
+			copiedNewTargetsMap, storageDiff, indexDiffBatch, err = f.copyFiles(txCtx, tx, fileNavGroup, destination, fc)
 		} else {
 			storageDiff, indexDiffBatch, err = f.moveFiles(txCtx, targets, destination, fc, dstNavigator)
 		}
@@ -1115,7 +1129,7 @@ func (f *DBFS) deleteFiles(ctx context.Context, targets []*File, opt *types.Enti
 	return staleEntities, indexToDelete, nil
 }
 
-func (f *DBFS) copyFiles(ctx context.Context, targets map[Navigator][]*File, destination *File, fc inventory.FileClient) (map[int]*ent.File, inventory.StorageDiff, *fs.IndexDiff, error) {
+func (f *DBFS) copyFiles(ctx context.Context, tx *inventory.Tx, targets map[Navigator][]*File, destination *File, fc inventory.FileClient) (map[int]*ent.File, inventory.StorageDiff, *fs.IndexDiff, error) {
 	if inventory.EffectiveGroup(f.user) == nil {
 		return nil, nil, nil, fmt.Errorf("user group not loaded")
 	}
@@ -1154,14 +1168,41 @@ func (f *DBFS) copyFiles(ctx context.Context, targets map[Navigator][]*File, des
 		}
 
 		if err := n.Walk(ctx, files, limit, math.MaxInt, func(targets []*File, level int) error {
-			// check logical user capacity for each file (copy reuses existing
-			// entities, so no new physical policy bytes are written).
+			// Match fc.Copy's logical quota calculation (skip in-progress
+			// upload placeholders and deduplicate entity IDs per file).
 			sizeTotal := int64(0)
 			for _, file := range targets {
-				sizeTotal += file.SizeUsed()
+				seenEntityIDs := make(map[int]struct{}, len(file.Entities()))
+				for _, e := range file.Entities() {
+					if e.UploadSessionID() != nil {
+						continue
+					}
+					if _, dup := seenEntityIDs[e.ID()]; dup {
+						continue
+					}
+					seenEntityIDs[e.ID()] = struct{}{}
+					sizeTotal += e.Size()
+				}
 			}
 
-			if err := f.validateUserCapacityRaw(ctx, sizeTotal, capacity); err != nil {
+			if tx != nil && f.userClient != nil && capacity.Total > 0 {
+				// Enforce quota atomically at the DB level on the locked users row.
+				// Net out uncommitted deletions/changes inside this same transaction
+				// (e.g. transactional overwrite) against maxTotal so DB storage +
+				// pending + sizeTotal <= capacity.Total holds under READ COMMITTED.
+				effectiveMax := capacity.Total
+				pending := inventory.PendingStorageDiff(ctx, destination.OwnerID())
+				if pending > 0 && pending >= effectiveMax {
+					return fs.ErrInsufficientCapacity
+				}
+				effectiveMax -= pending
+				if err := tx.ReserveStorage(ctx, f.userClient, destination.OwnerID(), sizeTotal, effectiveMax); err != nil {
+					if errors.Is(err, inventory.ErrInsufficientCapacity) {
+						return fs.ErrInsufficientCapacity
+					}
+					return serializer.NewError(serializer.CodeDBError, "Failed to reserve storage capacity", err)
+				}
+			} else if err := f.validateUserCapacityRaw(ctx, sizeTotal, capacity); err != nil {
 				return fs.ErrInsufficientCapacity
 			}
 
@@ -1193,7 +1234,13 @@ func (f *DBFS) copyFiles(ctx context.Context, targets map[Navigator][]*File, des
 				}
 			}
 
-			storageDiff.Merge(diff)
+			if tx != nil {
+				// Apply fc.Copy's positive diff to tx immediately so the next
+				// Walk page's PendingStorageDiff cancels this page's reservation.
+				tx.AppendStorageDiff(diff)
+			} else {
+				storageDiff.Merge(diff)
+			}
 
 			for _, file := range targets {
 				parentUri := copiedUriMap[file.Model.FileChildren]
