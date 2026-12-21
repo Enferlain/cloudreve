@@ -107,6 +107,7 @@ const (
 	RemoteDownloadTaskType        = "remote_download"
 	ImportTaskType                = "import"
 	BlobAuditTaskType             = "blob_audit"
+	EntityHashVerifyTaskType      = "entity_hash_verify"
 
 	FullTextIndexTaskType       = "full_text_index"
 	FullTextCopyTaskType        = "full_text_copy"
