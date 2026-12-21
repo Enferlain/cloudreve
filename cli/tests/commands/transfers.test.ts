@@ -9,7 +9,7 @@ async function transfer(c: Context) {
 
 import { CrUri } from "@cloudreve/sdk/files";
 import { errorResult } from "../../src/output/errors.js";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { download, upload } from "../../src/commands/transfers.js";
 import { context } from "./context.js";
 
@@ -433,4 +433,75 @@ it("keeps explicit interruption paused, validates failure state and never persis
     y.data["transfers.json"] = [{ ...job, status: "failed", failure }];
     await expect(transfer(y.c)).rejects.toThrow("Invalid");
   }
+});
+
+it("forwards source timestamps on upload and restores mtime on download unless unknown", async () => {
+  const up = context();
+  up.raw.bytes.source.mockResolvedValueOnce({
+    size: 10,
+    path: "/tmp/old.txt",
+    fingerprint: "b".repeat(64),
+    lastModifiedMs: -5000,
+    sourceCreatedAtMs: 1_600_000_000_123,
+  });
+  await upload(up.c, "/tmp/old.txt", new CrUri("cloudreve://my/old.txt"));
+  expect(up.b.uploads.create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      last_modified: -5000,
+      source_created_at: 1_600_000_000_123,
+    }),
+    "local",
+    up.c.signal,
+  );
+
+  // Epoch 0 must be forwarded (never dropped as falsy).
+  const epoch = context();
+  epoch.raw.bytes.source.mockResolvedValueOnce({
+    size: 1,
+    path: "/tmp/epoch.txt",
+    fingerprint: "c".repeat(64),
+    lastModifiedMs: 0,
+  });
+  await upload(epoch.c, "/tmp/epoch.txt", new CrUri("cloudreve://my/epoch.txt"));
+  expect(epoch.b.uploads.create).toHaveBeenCalledWith(
+    expect.objectContaining({ last_modified: 0 }),
+    "local",
+    epoch.c.signal,
+  );
+
+  // Download with known remote updated_at passes mtimeMs to sink.finish.
+  const dl = context();
+  const finish = vi.fn();
+  dl.raw.bytes.destination.mockResolvedValueOnce({
+    partial: "/tmp/partial",
+    size: () => 0,
+    append: vi.fn(),
+    close: vi.fn(),
+    finish,
+  });
+  dl.b.files.info.mockResolvedValueOnce({
+    ...dl.file,
+    updated_at: "2023-07-20T14:30:05.123Z",
+    last_modified_unknown: false,
+  });
+  await download(dl.c, new CrUri("cloudreve://my/a"), "/tmp/out");
+  expect(finish).toHaveBeenCalledWith({ mtimeMs: Date.parse("2023-07-20T14:30:05.123Z") });
+
+  // Download with last_modified_unknown MUST NOT apply an unrelated date.
+  const unknown = context();
+  const finishUnknown = vi.fn();
+  unknown.raw.bytes.destination.mockResolvedValueOnce({
+    partial: "/tmp/partial",
+    size: () => 0,
+    append: vi.fn(),
+    close: vi.fn(),
+    finish: finishUnknown,
+  });
+  unknown.b.files.info.mockResolvedValueOnce({
+    ...unknown.file,
+    updated_at: "2026-01-01T00:00:00Z",
+    last_modified_unknown: true,
+  });
+  await download(unknown.c, new CrUri("cloudreve://my/a"), "/tmp/out");
+  expect(finishUnknown).toHaveBeenCalledWith(undefined);
 });

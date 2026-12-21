@@ -21,6 +21,7 @@ func cloneFileProps(src *types.FileProps) *types.FileProps {
 	dst := &types.FileProps{
 		View:                 src.View,
 		LastModifiedIsSource: src.LastModifiedIsSource,
+		LastModifiedUnknown:  src.LastModifiedUnknown,
 	}
 	if src.SourceCreatedAt != nil {
 		t := src.SourceCreatedAt.UTC()
@@ -50,15 +51,45 @@ func copyFilePropsForOwner(src *types.FileProps, sameOwner bool) *types.FileProp
 		dst.View = nil
 	}
 	if dst.View == nil && dst.SourceCreatedAt == nil && !dst.LastModifiedIsSource &&
+		!dst.LastModifiedUnknown &&
 		len(dst.VersionModifiedAt) == 0 && len(dst.VersionModifiedIsSource) == 0 {
 		return nil
 	}
 	return dst
 }
 
+// snapshotLegacyVersionTimestamp preserves a file's currently known logical
+// timestamp under prevEntityID before a version replacement or switch moves
+// primary_entity away from it. If the current active version is already marked
+// LastModifiedUnknown, its stale files.updated_at MUST NOT be snapshotted.
+func snapshotLegacyVersionTimestamp(existing *types.FileProps, prevEntityID int, prevUpdatedAt time.Time) *types.FileProps {
+	props := cloneFileProps(existing)
+	if prevEntityID == 0 || prevUpdatedAt.IsZero() || props.LastModifiedUnknown {
+		return props
+	}
+	key := strconv.Itoa(prevEntityID)
+	if props.VersionModifiedAt != nil {
+		if _, ok := props.VersionModifiedAt[key]; ok {
+			return props
+		}
+	}
+	if props.VersionModifiedAt == nil {
+		props.VersionModifiedAt = make(map[string]time.Time, 1)
+	}
+	props.VersionModifiedAt[key] = prevUpdatedAt.UTC()
+	if props.LastModifiedIsSource {
+		if props.VersionModifiedIsSource == nil {
+			props.VersionModifiedIsSource = make(map[string]bool, 1)
+		}
+		props.VersionModifiedIsSource[key] = true
+	}
+	return props
+}
+
 func recordFileVersionTimestamp(existing *types.FileProps, entityID int, modifiedAt time.Time, isSource bool, sourceCreatedAt *time.Time) *types.FileProps {
 	props := cloneFileProps(existing)
 	props.LastModifiedIsSource = isSource
+	props.LastModifiedUnknown = false
 	if sourceCreatedAt != nil {
 		t := sourceCreatedAt.UTC()
 		props.SourceCreatedAt = &t

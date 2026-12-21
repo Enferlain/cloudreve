@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
 	"github.com/gofrs/uuid"
+	kpzip "github.com/klauspost/compress/zip"
 	"github.com/mholt/archives"
 )
 
@@ -464,18 +466,7 @@ func (m *ExtractArchiveTask) masterExtractArchive(ctx context.Context, dep depen
 		}
 
 		fileData := &fs.UploadRequest{
-			Props: &fs.UploadProps{
-				Uri:  savePath,
-				Size: f.Size(),
-				LastModified: func() *time.Time {
-					if f.FileInfo.ModTime().IsZero() {
-						return nil
-					}
-					t := f.FileInfo.ModTime().UTC()
-					return &t
-				}(),
-				LastModifiedIsSource: !f.FileInfo.ModTime().IsZero(),
-			},
+			Props: extractUploadProps(savePath, f),
 			ProgressFunc: func(current, diff int64, total int64) {
 				atomic.AddInt64(&m.progress[ProgressTypeExtractSize].Current, diff)
 			},
@@ -924,18 +915,7 @@ func (m *SlaveExtractArchiveTask) Do(ctx context.Context) (task.Status, error) {
 		}
 
 		fileData := &fs.UploadRequest{
-			Props: &fs.UploadProps{
-				Uri:  savePath,
-				Size: f.Size(),
-				LastModified: func() *time.Time {
-					if f.FileInfo.ModTime().IsZero() {
-						return nil
-					}
-					t := f.FileInfo.ModTime().UTC()
-					return &t
-				}(),
-				LastModifiedIsSource: !f.FileInfo.ModTime().IsZero(),
-			},
+			Props: extractUploadProps(savePath, f),
 			ProgressFunc: func(current, diff int64, total int64) {
 				atomic.AddInt64(&m.progress[ProgressTypeExtractSize].Current, diff)
 			},
@@ -972,6 +952,43 @@ func (m *SlaveExtractArchiveTask) Progress(ctx context.Context) queue.Progresses
 	m.Lock()
 	defer m.Unlock()
 	return m.progress
+}
+
+// extractUploadProps builds upload metadata for an extracted archive entry,
+// recovering original modification and creation/birth timestamps from ZIP
+// extra fields (NTFS 0x000a / Info-ZIP 0x5455) when present.
+func extractUploadProps(savePath *fs.URI, f archives.FileInfo) *fs.UploadProps {
+	var modTime *time.Time
+	var srcCreated *time.Time
+	var extra []byte
+	switch zh := f.Header.(type) {
+	case kpzip.FileHeader:
+		extra = zh.Extra
+	case *kpzip.FileHeader:
+		if zh != nil {
+			extra = zh.Extra
+		}
+	case zip.FileHeader:
+		extra = zh.Extra
+	case *zip.FileHeader:
+		if zh != nil {
+			extra = zh.Extra
+		}
+	}
+	if len(extra) > 0 {
+		modTime, srcCreated = fs.ExtractZipTimestamps(extra)
+	}
+	if modTime == nil && !f.FileInfo.ModTime().IsZero() {
+		t := f.FileInfo.ModTime().UTC()
+		modTime = &t
+	}
+	return &fs.UploadProps{
+		Uri:                  savePath,
+		Size:                 f.Size(),
+		LastModified:         modTime,
+		SourceCreatedAt:      srcCreated,
+		LastModifiedIsSource: modTime != nil,
+	}
 }
 
 func isFileInMask(path string, mask []string) bool {

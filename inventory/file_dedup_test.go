@@ -3,6 +3,7 @@ package inventory
 import (
 	"context"
 	stdsql "database/sql"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -428,4 +429,83 @@ func TestCopyLinkedEntityRefCountGuard(t *testing.T) {
 	require.Equal(t, 2, client.Entity.GetX(ctx, liveEnt.ID).ReferenceCount)
 	require.Equal(t, 0, client.Entity.GetX(ctx, staleEnt.ID).ReferenceCount)
 	require.Len(t, client.Entity.GetX(ctx, staleEnt.ID).QueryFile().AllX(ctx), 1)
+}
+
+func TestLegacyVersionTimestampSnapshotAndUnknownDistinction(t *testing.T) {
+	ctx := context.Background()
+	client := enttest.Open(t, "sqlite3", "file:"+t.Name()+"?mode=memory&cache=shared")
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	fc := NewFileClient(client, conf.SQLite3DB, nil)
+
+	u, root, p := dedupFixture(t, client, "legacy")
+
+	// v0 is an older historical version whose logical timestamp was already lost
+	// before this implementation existed.
+	v0 := mkHashedEntity(client, ctx, u, p, "h0", 10)
+	// v1 is the legacy primary version whose known logical timestamp is T1.
+	t1 := time.Date(2021, 5, 7, 9, 11, 13, 0, time.UTC)
+	v1 := mkHashedEntity(client, ctx, u, p, "h1", 20)
+	// v2 is a replacement uploaded under the new implementation with source T2.
+	t2 := time.Date(2024, 9, 15, 17, 19, 21, 0, time.UTC)
+	v2 := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource("cloudreve/h2").
+		SetSize(30).
+		SetHash("h2").
+		SetReferenceCount(1).
+		SetCreatedBy(u.ID).
+		SetUploadSessionID(uuid.Must(uuid.NewV4())).
+		SetStoragePolicyEntities(p.ID).
+		SaveX(ctx)
+
+	legacyFile := client.File.Create().
+		SetName("legacy.txt").
+		SetType(int(types.FileTypeFile)).
+		SetOwner(u).
+		SetParent(root).
+		SetSize(20).
+		SetPrimaryEntity(v1.ID).
+		SetUpdatedAt(t1).
+		AddEntities(v0, v1, v2).
+		SaveX(ctx)
+
+	// Load with edges for UpgradePlaceholder.
+	legacyFile = client.File.Query().Where(file.ID(legacyFile.ID)).WithEntities().OnlyX(ctx)
+	require.NoError(t, fc.UpgradePlaceholder(ctx, legacyFile, &t2, v2.ID, types.EntityTypeVersion, UpgradeTimestampOptions{
+		LastModifiedIsSource: true,
+	}))
+
+	afterUpgrade := client.File.GetX(ctx, legacyFile.ID)
+	require.True(t, afterUpgrade.UpdatedAt.UTC().Equal(t2))
+	require.True(t, afterUpgrade.Props.LastModifiedIsSource)
+	require.False(t, afterUpgrade.Props.LastModifiedUnknown)
+	require.Equal(t, v2.ID, afterUpgrade.PrimaryEntity)
+
+	// Restore v1: its known pre-upgrade logical timestamp MUST have been preserved.
+	require.NoError(t, fc.SetPrimaryEntity(ctx, afterUpgrade, v1))
+	afterV1 := client.File.GetX(ctx, legacyFile.ID)
+	require.Equal(t, v1.ID, afterV1.PrimaryEntity)
+	require.True(t, afterV1.UpdatedAt.UTC().Equal(t1))
+	require.False(t, afterV1.Props.LastModifiedIsSource)
+	require.False(t, afterV1.Props.LastModifiedUnknown)
+
+	// Restore v0 (truly unrecorded legacy historical version): files.updated_at is
+	// untouched, provenance is cleared, and LastModifiedUnknown MUST be true.
+	require.NoError(t, fc.SetPrimaryEntity(ctx, afterV1, v0))
+	afterV0 := client.File.GetX(ctx, legacyFile.ID)
+	require.Equal(t, v0.ID, afterV0.PrimaryEntity)
+	require.True(t, afterV0.UpdatedAt.UTC().Equal(t1))
+	require.False(t, afterV0.Props.LastModifiedIsSource)
+	require.True(t, afterV0.Props.LastModifiedUnknown)
+
+	// Switch back to v2: v2's recorded timestamp and source flag return, AND v0's
+	// unknown slot was NOT poisoned with T1.
+	require.NoError(t, fc.SetPrimaryEntity(ctx, afterV0, v2))
+	afterV2 := client.File.GetX(ctx, legacyFile.ID)
+	require.Equal(t, v2.ID, afterV2.PrimaryEntity)
+	require.True(t, afterV2.UpdatedAt.UTC().Equal(t2))
+	require.True(t, afterV2.Props.LastModifiedIsSource)
+	require.False(t, afterV2.Props.LastModifiedUnknown)
+	_, v0Recorded := afterV2.Props.VersionModifiedAt[strconv.Itoa(v0.ID)]
+	require.False(t, v0Recorded)
 }

@@ -315,6 +315,11 @@ type (
 		// epoch 0 and pre-1970 values). When false/absent, files.updated_at was
 		// server-generated or predates provenance tracking.
 		LastModifiedIsSource bool `json:"last_modified_is_source,omitempty"`
+		// LastModifiedUnknown is true when the currently selected version is a
+		// legacy historical version whose own logical modification timestamp was
+		// not recorded before it was replaced. files.updated_at is left intact
+		// for compatibility, but MUST NOT be presented as that version's date.
+		LastModifiedUnknown bool `json:"last_modified_unknown,omitempty"`
 		// VersionModifiedAt maps entity ID (decimal string for JSON) to the
 		// logical file's modification timestamp recorded for that version on
 		// THIS file — never derived from a sibling file sharing the entity.

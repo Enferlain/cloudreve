@@ -22,6 +22,10 @@ interface Transfer {
   partial?: string;
   overwrite: boolean;
   needsPassword?: boolean;
+  lastModifiedMs?: number;
+  sourceCreatedAtMs?: number;
+  remoteUpdatedAtMs?: number;
+  remoteLastModifiedUnknown?: boolean;
   authContext?: string;
   profileId?: string;
   credentialStore?: string;
@@ -66,6 +70,14 @@ function validateRecords(c: Context, list: unknown): Transfer[] {
         !/^[A-Za-z0-9_-]{1,64}$/.test(t.profile) ||
         typeof t.overwrite !== "boolean" ||
         (t.needsPassword !== undefined && typeof t.needsPassword !== "boolean") ||
+        (t.lastModifiedMs !== undefined &&
+          (typeof t.lastModifiedMs !== "number" || !Number.isFinite(t.lastModifiedMs))) ||
+        (t.sourceCreatedAtMs !== undefined &&
+          (typeof t.sourceCreatedAtMs !== "number" || !Number.isFinite(t.sourceCreatedAtMs))) ||
+        (t.remoteUpdatedAtMs !== undefined &&
+          (typeof t.remoteUpdatedAtMs !== "number" || !Number.isFinite(t.remoteUpdatedAtMs))) ||
+        (t.remoteLastModifiedUnknown !== undefined &&
+          typeof t.remoteLastModifiedUnknown !== "boolean") ||
         (t.direction === "upload" &&
           (typeof t.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(t.fingerprint))) ||
         (t.partial !== undefined && typeof t.partial !== "string") ||
@@ -303,7 +315,11 @@ async function runTransfer(c: Context, t: Transfer): Promise<unknown> {
         await (await c.backend()).downloads.run(bound, sink, save, () => {}, c.signal);
       }
 
-      await sink.finish();
+      await sink.finish(
+        !t.remoteLastModifiedUnknown && t.remoteUpdatedAtMs !== undefined
+          ? { mtimeMs: t.remoteUpdatedAtMs }
+          : undefined,
+      );
     } finally {
       await sink.close();
     }
@@ -320,6 +336,7 @@ export async function prepareUpload(
   size: number,
   target: CrUri,
   previous?: string,
+  timestamps?: { lastModifiedMs?: number; sourceCreatedAtMs?: number },
 ): Promise<UploadCheckpoint> {
   const b = await c.backend();
   const parent = await b.files.list(target.parent().toString(), { page_size: 1 }, c.signal);
@@ -329,15 +346,22 @@ export async function prepareUpload(
   }
 
   const policy = selectUploadPolicy(parent.storage_policy);
+  const request = {
+    uri: target.toString(),
+    size,
+    policy_id: policy.id,
+    encryption_supported: ["aes-256-ctr"],
+    ...(previous ? { entity_type: "version" as const, previous } : {}),
+    ...(timestamps?.lastModifiedMs !== undefined
+      ? { last_modified: timestamps.lastModifiedMs }
+      : {}),
+    ...(timestamps?.sourceCreatedAtMs !== undefined
+      ? { source_created_at: timestamps.sourceCreatedAtMs }
+      : {}),
+  };
 
   return b.uploads.create(
-    {
-      uri: target.toString(),
-      size,
-      policy_id: policy.id,
-      encryption_supported: ["aes-256-ctr"],
-      ...(previous ? { entity_type: "version" as const, previous } : {}),
-    },
+    request as Parameters<typeof b.uploads.create>[0],
     policy.type,
     c.signal,
   );
@@ -351,7 +375,10 @@ export async function upload(
 ): Promise<unknown> {
   const source = await c.bytes.source(local, c.signal);
   const b = await c.backend();
-  const checkpoint = await prepareUpload(c, source.size, target, previous);
+  const checkpoint = await prepareUpload(c, source.size, target, previous, {
+    lastModifiedMs: source.lastModifiedMs,
+    sourceCreatedAtMs: source.sourceCreatedAtMs,
+  });
 
   const t: Transfer = {
     id: c.bytes.uniqueId(),
@@ -363,6 +390,10 @@ export async function upload(
     local: source.path,
     fingerprint: source.fingerprint,
     overwrite: false,
+    ...(source.lastModifiedMs !== undefined ? { lastModifiedMs: source.lastModifiedMs } : {}),
+    ...(source.sourceCreatedAtMs !== undefined
+      ? { sourceCreatedAtMs: source.sourceCreatedAtMs }
+      : {}),
     checkpoint,
     status: "pending",
   };
@@ -379,9 +410,30 @@ export async function upload(
 }
 
 export async function download(c: Context, uri: CrUri, local: string): Promise<unknown> {
-  const checkpoint = c.inv.flags.guest
-    ? await (await c.publicBackend()).downloads.prepare(uri.toString())
-    : await (await c.backend()).downloads.prepare(uri.toString());
+  const reader = c.inv.flags.guest ? await c.publicBackend() : await c.backend();
+  const checkpoint = await reader.downloads.prepare(uri.toString());
+  let remoteUpdatedAtMs: number | undefined;
+  let remoteLastModifiedUnknown: boolean | undefined;
+
+  // Fetch file metadata to preserve the logical file's original modification
+  // timestamp (skipping unknown legacy version timestamps).
+  try {
+    const info = (await reader.files.info(uri.toString())) as {
+      updated_at?: string;
+      last_modified_unknown?: boolean;
+    };
+    if (info?.last_modified_unknown) {
+      remoteLastModifiedUnknown = true;
+    } else if (typeof info?.updated_at === "string" && info.updated_at.length > 0) {
+      const parsed = Date.parse(info.updated_at);
+      if (Number.isFinite(parsed)) {
+        remoteUpdatedAtMs = parsed;
+      }
+    }
+  } catch {
+    // Do not fail download when metadata endpoint omits timestamp fields or is
+    // unavailable (e.g., restricted share capabilities).
+  }
 
   const t: Transfer = {
     id: c.bytes.uniqueId(),
@@ -393,6 +445,8 @@ export async function download(c: Context, uri: CrUri, local: string): Promise<u
     local: await c.bytes.downloadPath(local, checkpoint.name),
     overwrite: !!c.inv.flags.overwrite,
     needsPassword: !!uri.password(),
+    ...(remoteUpdatedAtMs !== undefined ? { remoteUpdatedAtMs } : {}),
+    ...(remoteLastModifiedUnknown !== undefined ? { remoteLastModifiedUnknown } : {}),
     checkpoint: cleanDownload(checkpoint),
     status: "pending",
   };

@@ -271,6 +271,7 @@ type FileResponse struct {
 	UpdatedAt            time.Time           `json:"updated_at"`
 	SourceCreatedAt      *time.Time          `json:"source_created_at,omitempty"`
 	LastModifiedIsSource bool                `json:"last_modified_is_source,omitempty"`
+	LastModifiedUnknown  bool                `json:"last_modified_unknown,omitempty"`
 	Size                 int64               `json:"size"`
 	Metadata      map[string]string   `json:"metadata"`
 	Path          string              `json:"path,omitempty"`
@@ -314,13 +315,16 @@ type StoragePolicy struct {
 }
 
 type Entity struct {
-	ID            string           `json:"id"`
-	Size          int64            `json:"size"`
-	Type          types.EntityType `json:"type"`
-	CreatedAt     time.Time        `json:"created_at"`
-	StoragePolicy *StoragePolicy   `json:"storage_policy,omitempty"`
-	CreatedBy     *user.User       `json:"created_by,omitempty"`
-	EncryptedWith types.Cipher     `json:"encrypted_with,omitempty"`
+	ID               string           `json:"id"`
+	Size             int64            `json:"size"`
+	Type             types.EntityType `json:"type"`
+	CreatedAt        time.Time        `json:"created_at"`
+	ModifiedAt       *time.Time       `json:"modified_at,omitempty"`
+	ModifiedIsSource bool             `json:"modified_is_source,omitempty"`
+	ModifiedUnknown  bool             `json:"modified_unknown,omitempty"`
+	StoragePolicy    *StoragePolicy   `json:"storage_policy,omitempty"`
+	CreatedBy        *user.User       `json:"created_by,omitempty"`
+	EncryptedWith    types.Cipher     `json:"encrypted_with,omitempty"`
 }
 
 type Share struct {
@@ -481,6 +485,7 @@ func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashi
 	if tsInfo, ok := f.(fs.FileTimestampInfo); ok {
 		res.SourceCreatedAt = tsInfo.SourceCreatedAt()
 		res.LastModifiedIsSource = tsInfo.LastModifiedIsSource()
+		res.LastModifiedUnknown = tsInfo.LastModifiedUnknown()
 	}
 	return res
 }
@@ -493,12 +498,34 @@ func BuildExtendedInfo(ctx context.Context, u *ent.User, f fs.File, hasher hashi
 
 	dep := dependency.FromContext(ctx)
 	base := dep.SettingProvider().SiteURL(ctx)
+	tsInfo, _ := f.(fs.FileTimestampInfo)
+	verTsInfo, _ := f.(fs.FileVersionTimestampInfo)
 
 	ext := &ExtendedInfo{
 		StoragePolicy: BuildStoragePolicy(extendedInfo.StoragePolicy, hasher),
 		StorageUsed:   extendedInfo.StorageUsed,
 		Entities: lo.Map(f.Entities(), func(e fs.Entity, index int) Entity {
-			return BuildEntity(ctx, extendedInfo, e, hasher)
+			res := BuildEntity(ctx, extendedInfo, e, hasher)
+			if e.Type() != types.EntityTypeVersion {
+				return res
+			}
+			if verTsInfo != nil {
+				if ts, isSource, known := verTsInfo.VersionTimestamp(e.ID()); known {
+					res.ModifiedAt = &ts
+					res.ModifiedIsSource = isSource
+					return res
+				}
+			}
+			if e.ID() == f.PrimaryEntityID() && (tsInfo == nil || !tsInfo.LastModifiedUnknown()) {
+				ts := f.UpdatedAt().UTC()
+				res.ModifiedAt = &ts
+				if tsInfo != nil {
+					res.ModifiedIsSource = tsInfo.LastModifiedIsSource()
+				}
+				return res
+			}
+			res.ModifiedUnknown = true
+			return res
 		}),
 		DirectLinks: lo.Map(extendedInfo.DirectLinks, func(d *ent.DirectLink, index int) DirectLink {
 			return BuildDirectLink(d, hasher, base)

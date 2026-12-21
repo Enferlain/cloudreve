@@ -23,6 +23,93 @@ func unixToNTFSTicks(t time.Time) uint64 {
 	return uint64(sec+ntfsEpochDiffSecs)*1e7 + uint64(u.Nanosecond()/100)
 }
 
+func ntfsTicksToUnix(ticks uint64) time.Time {
+	sec := int64(ticks/1e7) - ntfsEpochDiffSecs
+	nsec := int64(ticks%1e7) * 100
+	return time.Unix(sec, nsec).UTC()
+}
+
+// ExtractZipTimestamps recovers modification and optional source creation
+// timestamps from ZIP extra fields emitted by Cloudreve and standard Windows /
+// Info-ZIP tools. NTFS 0x000a (100ns precision, full range including pre-1970
+// and epoch 0) takes precedence over Info-ZIP 0x5455 (1s UTC). Absent or zero
+// fields return nil so unavailable timestamps are never fabricated.
+func ExtractZipTimestamps(extra []byte) (modified *time.Time, sourceCreated *time.Time) {
+	var ext54Mod, ext54Cr *time.Time
+	var ntfsMod, ntfsCr *time.Time
+
+	for len(extra) >= 4 {
+		id := binary.LittleEndian.Uint16(extra[0:2])
+		sz := int(binary.LittleEndian.Uint16(extra[2:4]))
+		extra = extra[4:]
+		if len(extra) < sz {
+			break
+		}
+		data := extra[:sz]
+		extra = extra[sz:]
+
+		switch id {
+		case zipNTFSExtraID:
+			// 4 bytes reserved, followed by tag/size/value tuples.
+			if len(data) < 4 {
+				continue
+			}
+			pos := 4
+			for pos+4 <= len(data) {
+				tag := binary.LittleEndian.Uint16(data[pos : pos+2])
+				tsz := int(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
+				pos += 4
+				if pos+tsz > len(data) {
+					break
+				}
+				if tag == zipNTFSTagTime && tsz == 24 {
+					mTicks := binary.LittleEndian.Uint64(data[pos : pos+8])
+					cTicks := binary.LittleEndian.Uint64(data[pos+16 : pos+24])
+					if mTicks > 0 {
+						t := ntfsTicksToUnix(mTicks)
+						ntfsMod = &t
+					}
+					if cTicks > 0 {
+						t := ntfsTicksToUnix(cTicks)
+						ntfsCr = &t
+					}
+				}
+				pos += tsz
+			}
+		case zipExtTimeExtraID:
+			if len(data) < 1 {
+				continue
+			}
+			flags := data[0]
+			pos := 1
+			if flags&0x01 != 0 && pos+4 <= len(data) {
+				t := time.Unix(int64(binary.LittleEndian.Uint32(data[pos:pos+4])), 0).UTC()
+				ext54Mod = &t
+				pos += 4
+			}
+			if flags&0x02 != 0 && pos+4 <= len(data) {
+				pos += 4 // skip atime
+			}
+			if flags&0x04 != 0 && pos+4 <= len(data) {
+				t := time.Unix(int64(binary.LittleEndian.Uint32(data[pos:pos+4])), 0).UTC()
+				ext54Cr = &t
+			}
+		}
+	}
+
+	if ntfsMod != nil {
+		modified = ntfsMod
+	} else {
+		modified = ext54Mod
+	}
+	if ntfsCr != nil {
+		sourceCreated = ntfsCr
+	} else {
+		sourceCreated = ext54Cr
+	}
+	return modified, sourceCreated
+}
+
 // ApplyZipTimestamps encodes modification time (and optional source creation
 // time) identically for CreateHeader and CreateRaw archive paths with maximum
 // precision supported by the ZIP format:
@@ -42,7 +129,14 @@ func ApplyZipTimestamps(h *zip.FileHeader, modified time.Time, sourceCreated *ti
 	}
 	if !modified.IsZero() {
 		modUTC := modified.UTC()
-		h.SetModTime(modUTC)
+		dosTime := modUTC
+		// MS-DOS dates cannot represent years before 1980; clamp only the
+		// legacy 2s DOS fallback so readers without NTFS 0x000a do not see a
+		// wrapped year like 2098. NTFS 0x000a below keeps the exact 100ns time.
+		if dosTime.Year() < 1980 {
+			dosTime = time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		h.SetModTime(dosTime)
 		h.Modified = time.Time{}
 
 		// Emit 0x5455 first (for POSIX/Info-ZIP readers) when representable.

@@ -205,11 +205,21 @@ impl CloudreveFs {
     }
 
     fn ts(unix: i64) -> SystemTime {
-        if unix <= 0 {
-            UNIX_EPOCH
-        } else {
+        if unix >= 0 {
             UNIX_EPOCH + Duration::from_secs(unix as u64)
+        } else {
+            UNIX_EPOCH - Duration::from_secs((-unix) as u64)
         }
+    }
+
+    fn source_crtime(meta: &FileMetadata) -> SystemTime {
+        meta.props
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|p| p.get("source_created_at_rfc3339"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| crate::drive::sync::parse_rfc3339_to_system_time(s).ok())
+            .unwrap_or(UNIX_EPOCH)
     }
 
     /// Attributes for a relative path: the store entry wins when it exists so
@@ -222,6 +232,8 @@ impl CloudreveFs {
         }
         let meta = self.inventory_meta(rel)?;
         let kind = Self::file_type_for(&meta);
+        let mtime = crate::drive::sync::metadata_mtime_system_time(&meta)
+            .unwrap_or_else(|| Self::ts(meta.updated_at));
         Some(FileAttr {
             ino: INodeNo(ino),
             size: if kind == FileType::Directory {
@@ -230,10 +242,10 @@ impl CloudreveFs {
                 meta.size.max(0) as u64
             },
             blocks: 0,
-            atime: Self::ts(meta.updated_at),
-            mtime: Self::ts(meta.updated_at),
-            ctime: Self::ts(meta.updated_at),
-            crtime: Self::ts(meta.created_at),
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            crtime: Self::source_crtime(&meta),
             kind,
             perm: if kind == FileType::Directory {
                 0o755
@@ -320,20 +332,27 @@ impl CloudreveFs {
             io::Error::from_raw_os_error(libc::EIO)
         })?;
 
-        // Refresh the local snapshot so the next sync diff does not treat the
-        // freshly hydrated bytes as a local modification.
+        // Restore the logical file's original mtime on the materialized store
+        // file when known, then refresh the local snapshot (supporting pre-1970).
         if let Ok(Some(mut meta)) = self
             .ctx
             .inventory
             .query_by_path(&self.store_path_str(rel).unwrap_or_default())
-            && let Ok(fresh) = std::fs::metadata(&store)
-            && let Ok(mtime) = fresh.modified()
-            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
         {
-            meta.local_updated_at = Some(dur.as_millis() as i64);
-            meta.local_size = Some(fresh.len() as i64);
-            let entry = crate::inventory::MetadataEntry::from(&meta);
-            let _ = self.ctx.inventory.upsert(&entry);
+            if let Some(target_mtime) = crate::drive::sync::metadata_mtime_system_time(&meta)
+                && let Ok(file) = std::fs::File::open(&store)
+            {
+                let _ = file.set_modified(target_mtime);
+            }
+            if let Ok(fresh) = std::fs::metadata(&store)
+                && let Ok(mtime) = fresh.modified()
+                && let Some(mtime_ms) = crate::drive::sync::system_time_to_unix_millis(mtime)
+            {
+                meta.local_updated_at = Some(mtime_ms);
+                meta.local_size = Some(fresh.len() as i64);
+                let entry = crate::inventory::MetadataEntry::from(&meta);
+                let _ = self.ctx.inventory.upsert(&entry);
+            }
         }
         Ok(())
     }

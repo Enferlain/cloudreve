@@ -4,7 +4,10 @@ use crate::{
         placeholder::{ConvertOptions, LocalFileInfo, OpenOptions, UpdateOptions},
         placeholder_file::PlaceholderFile,
     },
-    drive::utils::notify_shell_change,
+    drive::{
+        sync::{file_timestamp_props, metadata_timestamps_from_props, system_time_to_unix_millis},
+        utils::notify_shell_change,
+    },
     inventory::{FileMetadata, InventoryDb, MetadataEntry},
 };
 use anyhow::{Context, Result};
@@ -142,14 +145,17 @@ impl CrPlaceholder {
                     .context("failed to convert to placeholder")?;
             }
 
-            // Update file metadata
-            let mut upload_options = UpdateOptions::default().mark_in_sync().metadata(
-                Metadata::default()
-                    .size(file_meta.size as u64)
-                    .changed(FileTime::from_unix_time(file_meta.updated_at)?)
-                    .written(FileTime::from_unix_time(file_meta.updated_at)?)
-                    .created(FileTime::from_unix_time(file_meta.created_at)?),
-            );
+            // Update file metadata with exact 100ns precision; never substitute
+            // server created_at for an unavailable source creation timestamp.
+            let (mtime, source_created) = metadata_timestamps_from_props(file_meta)?;
+            let mut meta = Metadata::default().size(file_meta.size as u64);
+            if let Some(m) = mtime {
+                meta = meta.changed(m).written(m);
+            }
+            if let Some(c) = source_created {
+                meta = meta.created(c);
+            }
+            let mut upload_options = UpdateOptions::default().mark_in_sync().metadata(meta);
 
             let dehydrate_requested =
                 self.options & CrPlaceholderOptions::InvalidateAllRange as u32 != 0;
@@ -188,21 +194,24 @@ impl CrPlaceholder {
                 .context("failed to get relative path")?;
             tracing::trace!(target: "drive::placeholder", relative_path = %relative_path.to_string_lossy(), "Relative path");
             let primary_entity = OsString::from(file_meta.etag.clone());
+            let (mtime, source_created) = metadata_timestamps_from_props(file_meta)?;
+            let mut meta = match file_meta.is_folder {
+                true => Metadata::directory(),
+                false => Metadata::file(),
+            }
+            .size(file_meta.size as u64);
+            if let Some(m) = mtime {
+                meta = meta.changed(m).written(m);
+            }
+            if let Some(c) = source_created {
+                meta = meta.created(c);
+            }
             let placeholder = PlaceholderFile::new(
                 self.local_path
                     .file_name()
                     .context("failed to get file name")?,
             )
-            .metadata(
-                match file_meta.is_folder {
-                    true => Metadata::directory(),
-                    false => Metadata::file(),
-                }
-                .size(file_meta.size as u64)
-                .changed(FileTime::from_unix_time(file_meta.updated_at)?)
-                .written(FileTime::from_unix_time(file_meta.updated_at)?)
-                .created(FileTime::from_unix_time(file_meta.created_at)?),
-            )
+            .metadata(meta)
             .mark_in_sync()
             .overwrite()
             .blob(primary_entity.into_encoded_bytes());
@@ -222,11 +231,7 @@ impl CrPlaceholder {
         let mut entry = MetadataEntry::from(file_meta);
         match LocalFileInfo::from_path(&self.local_path) {
             Ok(fresh) if fresh.exists => {
-                let mtime_ms = fresh.last_modified.and_then(|time| {
-                    time.duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|duration| duration.as_millis() as i64)
-                });
+                let mtime_ms = fresh.last_modified.and_then(system_time_to_unix_millis);
                 if let (Some(mtime_ms), Some(size)) = (mtime_ms, fresh.file_size) {
                     entry = entry.with_local_snapshot(mtime_ms, size as i64);
                 }
@@ -275,7 +280,7 @@ impl CrPlaceholder {
             etag: file_info.primary_entity.clone().unwrap_or_default(),
             id: 0,
             metadata: file_info.metadata.clone().unwrap_or_default(),
-            props: None,
+            props: file_timestamp_props(file_info),
             permissions: file_info.permission.clone().unwrap_or_default(),
             shared: file_info.shared.unwrap_or(false),
             conflict_state: None,

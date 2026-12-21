@@ -6,6 +6,10 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -144,7 +148,115 @@ func TestApplyZipTimestampsParityAndPrecision(t *testing.T) {
 				} else {
 					require.Zero(t, binary.LittleEndian.Uint64(ntfs[24:32]), "%s NTFS ctime must be 0 when unavailable", label)
 				}
+
+				gotMod, gotCr := ExtractZipTimestamps(zf.Extra)
+				require.NotNil(t, gotMod, "%s ExtractZipTimestamps mod", label)
+				require.True(t, gotMod.UTC().Equal(wantUTC), "%s extracted mod = %v, want %v", label, gotMod.UTC(), wantUTC)
+				if tc.created != nil {
+					require.NotNil(t, gotCr, "%s ExtractZipTimestamps cr", label)
+					wantCr := tc.created.UTC().Truncate(100 * time.Nanosecond)
+					require.True(t, gotCr.UTC().Equal(wantCr), "%s extracted cr = %v, want %v", label, gotCr.UTC(), wantCr)
+				} else {
+					require.Nil(t, gotCr, "%s extracted cr must be nil when absent", label)
+				}
 			}
 		})
+	}
+}
+
+func TestExtractZipTimestampsInfoZipOnlyAndExternalUnzip(t *testing.T) {
+	// Info-ZIP 0x5455-only extra field with mtime + atime + crtime (flags=0x07).
+	modSec := uint32(1700000005)
+	atSec := uint32(1700000100)
+	crSec := uint32(1600000003)
+	var extra [17]byte
+	binary.LittleEndian.PutUint16(extra[0:2], zipExtTimeExtraID)
+	binary.LittleEndian.PutUint16(extra[2:4], 13)
+	extra[4] = 0x07
+	binary.LittleEndian.PutUint32(extra[5:9], modSec)
+	binary.LittleEndian.PutUint32(extra[9:13], atSec)
+	binary.LittleEndian.PutUint32(extra[13:17], crSec)
+
+	gotMod, gotCr := ExtractZipTimestamps(extra[:])
+	require.NotNil(t, gotMod)
+	require.NotNil(t, gotCr)
+	require.Equal(t, int64(modSec), gotMod.Unix())
+	require.Equal(t, int64(crSec), gotCr.Unix())
+
+	// Empty extra returns nil, nil.
+	emptyMod, emptyCr := ExtractZipTimestamps(nil)
+	require.Nil(t, emptyMod)
+	require.Nil(t, emptyCr)
+
+	// Real external `unzip` extraction test under UTC and non-UTC TZ.
+	unzipBin, err := exec.LookPath("unzip")
+	if err != nil {
+		t.Skip("unzip binary not installed")
+	}
+
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "cloudreve.zip")
+	srcMod := time.Date(2023, 7, 20, 14, 30, 5, 123456700, time.UTC)
+	srcCr := time.Date(2019, 4, 3, 2, 1, 59, 654321000, time.UTC)
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{Name: "doc.bin", Method: zip.Deflate}
+	ApplyZipTimestamps(hdr, srcMod, &srcCr)
+	w, err := zw.CreateHeader(hdr)
+	require.NoError(t, err)
+	_, err = w.Write([]byte("real-unzip-payload"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	require.NoError(t, os.WriteFile(zipPath, buf.Bytes(), 0o644))
+
+	for _, tz := range []string{"UTC", "America/New_York"} {
+		outDir := filepath.Join(tmp, "out-"+tz)
+		require.NoError(t, os.MkdirAll(outDir, 0o755))
+		cmd := exec.Command(unzipBin, "-q", "-o", zipPath, "-d", outDir)
+		cmd.Env = append(os.Environ(), "TZ="+tz)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "unzip failed (TZ=%s): %s", tz, string(out))
+
+		extracted := filepath.Join(outDir, "doc.bin")
+		data, err := os.ReadFile(extracted)
+		require.NoError(t, err)
+		require.Equal(t, []byte("real-unzip-payload"), data)
+
+		st, err := os.Stat(extracted)
+		require.NoError(t, err)
+		// Info-ZIP unzip restores 0x5455 UTC mtime at 1s precision (odd second preserved).
+		require.Equal(t, srcMod.Unix(), st.ModTime().UTC().Unix(), "TZ=%s mtime=%v want=%v", tz, st.ModTime().UTC(), srcMod)
+	}
+
+	// Independent Windows-compatible NTFS 0x000a verification via Python zipfile.
+	if pyBin, err := exec.LookPath("python3"); err == nil {
+		script := `
+import struct, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'r') as zf:
+    info = zf.getinfo('doc.bin')
+    assert zf.read('doc.bin') == b'real-unzip-payload'
+    extra = info.extra
+    pos, found = 0, False
+    while pos + 4 <= len(extra):
+        eid, sz = struct.unpack_from('<HH', extra, pos)
+        data = extra[pos+4:pos+4+sz]
+        pos += 4 + sz
+        if eid == 0x000a:
+            assert sz == 32
+            res, tag, tsz, mt, at, ct = struct.unpack_from('<IHHQQQ', data, 0)
+            assert res == 0 and tag == 1 and tsz == 24
+            assert mt == int(sys.argv[2]), f"mt={mt}"
+            assert at == 0, f"at={at}"
+            assert ct == int(sys.argv[3]), f"ct={ct}"
+            found = True
+    assert found, "missing NTFS 0x000a extra field"
+`
+		cmd := exec.Command(pyBin, "-c", script, zipPath,
+			strconv.FormatUint(unixToNTFSTicks(srcMod), 10),
+			strconv.FormatUint(unixToNTFSTicks(srcCr), 10),
+		)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "python3 NTFS verification failed: %s", string(out))
 	}
 }

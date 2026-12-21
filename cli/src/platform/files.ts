@@ -1,7 +1,7 @@
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { createHash, createCipheriv, randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream, openAsBlob } from "node:fs";
-import { link, lstat, mkdtemp, open, rename, rm, stat, unlink } from "node:fs/promises";
+import { link, lstat, mkdtemp, open, rename, rm, stat, unlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { validateName } from "@cloudreve/sdk/files";
 import { aesCtrPosition } from "@cloudreve/sdk/transfers";
@@ -18,10 +18,15 @@ function nodeStream(stream: ReadableStream<Uint8Array>) {
   return Readable.fromWeb(stream as unknown as NodeReadableStream);
 }
 
+export interface LocalTimestamps {
+  lastModifiedMs?: number;
+  sourceCreatedAtMs?: number;
+}
+
 export async function source(
   path: string,
   signal?: AbortSignal,
-): Promise<UploadSource & { path: string; fingerprint: string }> {
+): Promise<UploadSource & { path: string; fingerprint: string } & LocalTimestamps> {
   const absolute = resolve(path);
   const info = await stat(absolute);
 
@@ -52,10 +57,21 @@ export async function source(
     throw new CliError("input", "Local source changed while fingerprinting");
   }
 
+  const lastModifiedMs = Number.isFinite(info.mtimeMs) ? Math.floor(info.mtimeMs) : undefined;
+  // On Linux without statx birth time support, Node may report birthtimeMs as
+  // 0; only forward sourceCreatedAtMs when non-zero (preserving genuine
+  // negative pre-1970 birth times where supported).
+  const sourceCreatedAtMs =
+    Number.isFinite(info.birthtimeMs) && info.birthtimeMs !== 0
+      ? Math.floor(info.birthtimeMs)
+      : undefined;
+
   return {
     path: absolute,
     size: info.size,
     fingerprint,
+    ...(lastModifiedMs !== undefined ? { lastModifiedMs } : {}),
+    ...(sourceCreatedAtMs !== undefined ? { sourceCreatedAtMs } : {}),
     async chunk(start, end, encryption, progress, operationSignal) {
       const chunkSignal =
         signal && operationSignal
@@ -125,7 +141,12 @@ export async function destination(
   path: string,
   overwrite: boolean,
   partial?: string,
-): Promise<DownloadDestination & { partial: string; finish(): Promise<void> }> {
+): Promise<
+  DownloadDestination & {
+    partial: string;
+    finish(timestamps?: { mtimeMs?: number }): Promise<void>;
+  }
+> {
   const absolute = resolve(path);
   const temporary = partial ?? `${absolute}.cloudreve-${randomUUID()}.part`;
 
@@ -196,7 +217,7 @@ export async function destination(
         closed = true;
       }
     },
-    async finish() {
+    async finish(timestamps?: { mtimeMs?: number }) {
       if (!closed) {
         await handle.sync();
         await handle.close();
@@ -208,6 +229,11 @@ export async function destination(
       } else {
         await link(temporary, absolute);
         await unlink(temporary);
+      }
+
+      if (timestamps?.mtimeMs !== undefined && Number.isFinite(timestamps.mtimeMs)) {
+        const current = await stat(absolute);
+        await utimes(absolute, current.atimeMs / 1000, timestamps.mtimeMs / 1000);
       }
     },
   };

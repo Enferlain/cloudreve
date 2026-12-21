@@ -3,6 +3,7 @@ package dbfs
 import (
 	"encoding/gob"
 	"path"
+	"strconv"
 	"sync"
 	"time"
 
@@ -158,6 +159,29 @@ func (f *File) LastModifiedIsSource() bool {
 		return false
 	}
 	return f.Model.Props.LastModifiedIsSource
+}
+
+// LastModifiedUnknown reports whether the active version is a legacy historical
+// version whose own logical modification timestamp was not recorded.
+func (f *File) LastModifiedUnknown() bool {
+	if f.Model == nil || f.Model.Props == nil {
+		return false
+	}
+	return f.Model.Props.LastModifiedUnknown
+}
+
+// VersionTimestamp returns this logical file's recorded modification timestamp
+// and source provenance for the given version entity ID.
+func (f *File) VersionTimestamp(entityID int) (time.Time, bool, bool) {
+	if f.Model == nil || f.Model.Props == nil || f.Model.Props.VersionModifiedAt == nil {
+		return time.Time{}, false, false
+	}
+	key := strconv.Itoa(entityID)
+	ts, ok := f.Model.Props.VersionModifiedAt[key]
+	if !ok {
+		return time.Time{}, false, false
+	}
+	return ts.UTC(), f.Model.Props.VersionModifiedIsSource[key], true
 }
 
 func (f *File) ExtendedInfo() *fs.FileExtendedInfo {

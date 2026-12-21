@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     cfapi::placeholder::LocalFileInfo,
+    drive::sync::{file_timestamp_props, metadata_mtime_system_time, system_time_to_unix_millis},
     inventory::{FileMetadata, InventoryDb, MetadataEntry},
 };
 
@@ -129,14 +130,21 @@ impl CrPlaceholder {
             std::fs::create_dir_all(parent).context("failed to create parent directory")?;
         }
 
+        // Restore the remote logical file's modification timestamp on disk when
+        // known (skipping unknown legacy timestamps so an unrelated date is
+        // never applied).
+        if !file_meta.is_folder && self.local_path.is_file() {
+            if let Some(mtime) = metadata_mtime_system_time(file_meta) {
+                if let Ok(file) = std::fs::File::open(&self.local_path) {
+                    let _ = file.set_modified(mtime);
+                }
+            }
+        }
+
         let mut entry = MetadataEntry::from(file_meta);
         match LocalFileInfo::from_path(&self.local_path) {
             Ok(fresh) if fresh.exists => {
-                let mtime_ms = fresh.last_modified.and_then(|time| {
-                    time.duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|duration| duration.as_millis() as i64)
-                });
+                let mtime_ms = fresh.last_modified.and_then(system_time_to_unix_millis);
                 if let (Some(mtime_ms), Some(size)) = (mtime_ms, fresh.file_size) {
                     entry = entry.with_local_snapshot(mtime_ms, size as i64);
                 }
@@ -188,7 +196,7 @@ impl CrPlaceholder {
                 .clone(),
             shared: file_info.shared.unwrap_or(false),
             metadata: file_info.metadata.clone().unwrap_or_default(),
-            props: None,
+            props: file_timestamp_props(file_info),
             conflict_state: None,
             local_updated_at: None,
             local_size: None,
@@ -269,5 +277,70 @@ mod tests {
             .unwrap();
 
         assert!(local_path.is_dir());
+    }
+
+    #[test]
+    fn remote_file_commit_restores_mtime_on_existing_file_and_skips_unknown() {
+        let temp = tempdir().unwrap();
+        let sync_root = temp.path().join("sync");
+        let local_path = sync_root.join("restored.txt");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        std::fs::write(&local_path, b"hello").unwrap();
+        let inventory = Arc::new(InventoryDb::with_path(temp.path().join("meta.db")).unwrap());
+        let drive_id = Uuid::new_v4();
+
+        let remote = FileResponse {
+            file_type: file_type::FILE,
+            id: "file-id".to_string(),
+            name: "restored.txt".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2023-07-20T14:30:05.123456Z".to_string(),
+            source_created_at: Some("2020-02-02T02:02:02Z".to_string()),
+            last_modified_is_source: true,
+            last_modified_unknown: false,
+            size: 5,
+            path: "cloudreve://restored.txt".to_string(),
+            primary_entity: Some("etag-1".to_string()),
+            ..Default::default()
+        };
+
+        CrPlaceholder::new(local_path.clone(), sync_root.clone(), drive_id)
+            .with_remote_file(&remote)
+            .commit(inventory.clone())
+            .unwrap();
+
+        let mtime = std::fs::metadata(&local_path).unwrap().modified().unwrap();
+        let expected =
+            crate::drive::sync::parse_rfc3339_to_system_time("2023-07-20T14:30:05.123456Z")
+                .unwrap();
+        let diff = mtime
+            .duration_since(expected)
+            .or_else(|e| Ok::<_, std::convert::Infallible>(e.duration()))
+            .unwrap();
+        assert!(diff < std::time::Duration::from_millis(1), "mtime diff = {diff:?}");
+
+        let stored = inventory
+            .query_by_path(local_path.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.props.as_ref().unwrap()["source_created_at_rfc3339"],
+            "2020-02-02T02:02:02Z"
+        );
+        assert_eq!(stored.props.as_ref().unwrap()["last_modified_is_source"], true);
+
+        // Unknown legacy version timestamp must NOT overwrite local mtime.
+        let unknown_remote = FileResponse {
+            updated_at: "2026-06-01T00:00:00Z".to_string(),
+            last_modified_is_source: false,
+            last_modified_unknown: true,
+            ..remote
+        };
+        CrPlaceholder::new(local_path.clone(), sync_root, drive_id)
+            .with_remote_file(&unknown_remote)
+            .commit(inventory)
+            .unwrap();
+        let mtime_after = std::fs::metadata(&local_path).unwrap().modified().unwrap();
+        assert_eq!(mtime_after, mtime);
     }
 }

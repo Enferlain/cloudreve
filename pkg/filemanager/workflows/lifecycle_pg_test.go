@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +24,7 @@ import (
 	entfile "github.com/cloudreve/Cloudreve/v4/ent/file"
 	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
 	"github.com/cloudreve/Cloudreve/v4/ent/storagepolicy"
+	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	entuser "github.com/cloudreve/Cloudreve/v4/ent/user"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
@@ -33,6 +36,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
+	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
 	"github.com/gofrs/uuid"
 	_ "github.com/lib/pq"
@@ -400,6 +404,89 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 	require.True(t, dryRunTimes["/original.bin"].Equal(tsA), "dry-run /original.bin = %v, want %v", dryRunTimes["/original.bin"], tsA)
 	require.True(t, dryRunTimes["/copy1.bin"].Equal(tsB), "dry-run /copy1.bin = %v, want %v", dryRunTimes["/copy1.bin"], tsB)
 	require.True(t, dryRunTimes["/copy2.bin"].Equal(tsC), "dry-run /copy2.bin = %v, want %v", dryRunTimes["/copy2.bin"], tsC)
+
+	// Real Cloudreve CreateArchive -> upload -> ExtractArchiveTask round-trip (verifies
+	// source_created_at and logical modified timestamps survive full archive extraction).
+	var archiveBuf bytes.Buffer
+	failedArchive, err := fm.CreateArchive(ctx, []*fs.URI{uriA, uriB, uriC}, &archiveBuf, fs.WithArchiveCompression(true), fs.WithArchiveWorkers(2))
+	require.NoError(t, err)
+	require.Equal(t, 0, failedArchive)
+
+	if unzipBin, err := exec.LookPath("unzip"); err == nil {
+		zipDisk := filepath.Join(extractRoot, "pg-cloudreve.zip")
+		require.NoError(t, os.WriteFile(zipDisk, archiveBuf.Bytes(), 0o644))
+		unzipDir := filepath.Join(extractRoot, "pg-unzip")
+		require.NoError(t, os.MkdirAll(unzipDir, 0o755))
+		cmd := exec.Command(unzipBin, "-q", "-o", zipDisk, "-d", unzipDir)
+		cmd.Env = append(os.Environ(), "TZ=America/New_York")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			// Info-ZIP exits 1 solely for leading-slash stripping warnings.
+			outStr := string(out)
+			if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 || !strings.Contains(outStr, "stripped absolute path spec") {
+				require.NoError(t, err, "unzip failed: %s", outStr)
+			}
+		}
+		for name, wantTS := range map[string]time.Time{
+			"original.bin": tsA.UTC(),
+			"copy1.bin":    tsB.UTC(),
+			// Info-ZIP unzip ignores NTFS 0x000a and cannot restore pre-1970
+			// timestamps from 0x5455; the DOS fallback is clamped to 1980-01-01
+			// (no 2098 wraparound), which unzip interprets as local time under
+			// TZ=America/New_York (EST = UTC-5 -> 05:00:00 UTC). Cloudreve's
+			// ExtractArchiveTask below verifies exact 1969-12-31 23:59:59.500 UTC.
+			"copy2.bin": time.Date(1980, 1, 1, 5, 0, 0, 0, time.UTC),
+		} {
+			st, err := os.Stat(filepath.Join(unzipDir, name))
+			require.NoError(t, err)
+			require.Equal(t, wantTS.Unix(), st.ModTime().UTC().Unix(), "unzip %s mtime = %v, want %v", name, st.ModTime().UTC(), wantTS)
+		}
+	}
+
+	zipURI := makeURI("bundle.zip")
+	zipSess, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
+		Props: &fs.UploadProps{
+			Uri:             zipURI,
+			Size:            int64(archiveBuf.Len()),
+			UploadSessionID: uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:        time.Now().Add(time.Hour),
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fm.Upload(ctx, &fs.UploadRequest{
+		File:  io.NopCloser(bytes.NewReader(archiveBuf.Bytes())),
+		Props: zipSess.Props.Copy(),
+		Mode:  fs.ModeOverwrite,
+	}, zipSess.Policy, zipSess))
+	_, err = fm.CompleteUpload(ctx, zipSess)
+	require.NoError(t, err)
+
+	extractDst := makeURI("extracted")
+	_, err = fm.Create(ctx, extractDst, types.FileTypeFolder)
+	require.NoError(t, err)
+	extractTask, err := NewExtractArchiveTask(ctx, zipURI.String(), extractDst.String(), "", "", nil, nil, NodeSelection{})
+	require.NoError(t, err)
+	et := extractTask.(*ExtractArchiveTask)
+	et.l = dep.Logger()
+	et.state = &ExtractArchiveTaskState{Uri: zipURI.String(), Dst: extractDst.String()}
+	et.progress = make(queue.Progresses)
+	extractStatus, err := et.masterExtractArchive(ctx, dep)
+	require.NoError(t, err)
+	require.Equal(t, task.StatusCompleted, extractStatus)
+
+	extractedB, err := fm.Get(ctx, makeURI("extracted/copy1.bin"))
+	require.NoError(t, err)
+	require.True(t, extractedB.UpdatedAt().UTC().Equal(tsB.UTC()), "extracted copy1.bin updated_at = %v, want %v", extractedB.UpdatedAt().UTC(), tsB.UTC())
+	extBInfo := extractedB.(fs.FileTimestampInfo)
+	require.True(t, extBInfo.LastModifiedIsSource())
+	require.NotNil(t, extBInfo.SourceCreatedAt(), "extracted copy1.bin must recover source_created_at from ZIP extra fields")
+	require.True(t, extBInfo.SourceCreatedAt().UTC().Equal(srcCrB.UTC()), "extracted copy1.bin source_created_at = %v, want %v", extBInfo.SourceCreatedAt().UTC(), srcCrB.UTC())
+
+	extractedC, err := fm.Get(ctx, makeURI("extracted/copy2.bin"))
+	require.NoError(t, err)
+	require.True(t, extractedC.UpdatedAt().UTC().Equal(tsC.UTC()), "extracted copy2.bin (pre-1970) updated_at = %v, want %v", extractedC.UpdatedAt().UTC(), tsC.UTC())
+	require.True(t, extractedC.(fs.FileTimestampInfo).LastModifiedIsSource())
+	require.NoError(t, fm.Delete(ctx, []*fs.URI{zipURI, extractDst}, fs.WithSysSkipSoftDelete(true)))
 
 	// Mandatory invariant: Cloudreve-only metadata edits (tags, colors) MUST NOT change mtime.
 	require.NoError(t, fm.PatchMedata(ctx, []*fs.URI{uriB},

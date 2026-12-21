@@ -1,5 +1,5 @@
 import type * as FsPromises from "node:fs/promises";
-import { mkdtemp, readFile, readdir, rm, writeFile, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -453,6 +453,34 @@ it("follows bounded public redirects without forwarding account credentials", as
         true,
       ),
     ).rejects.toThrow("unavailable");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("preserves source mtime (including epoch 0 and pre-1970) and restores destination mtime", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cr-ts-"));
+  try {
+    for (const [name, targetSec] of [
+      ["odd.txt", 1700000005.25],
+      ["epoch.txt", 0],
+      ["pre1970.txt", -5.5],
+    ] as const) {
+      const srcPath = join(dir, name);
+      await writeFile(srcPath, "ts-payload");
+      await utimes(srcPath, targetSec, targetSec);
+
+      const s = await source(srcPath);
+      expect(s.lastModifiedMs).toBe(Math.floor(targetSec * 1000));
+
+      const dstPath = join(dir, "out-" + name);
+      const d = await destination(dstPath, false);
+      await d.append(Buffer.from("ts-payload"));
+      await d.finish({ mtimeMs: s.lastModifiedMs });
+
+      const st = await stat(dstPath);
+      expect(Math.floor(st.mtimeMs)).toBe(Math.floor(targetSec * 1000));
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -3,6 +3,7 @@ package workflows
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -15,9 +16,11 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent/storagepolicy"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
 	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
+	"github.com/mholt/archives"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,4 +120,58 @@ func TestSlaveCreateArchiveTaskPreservesLogicalModified(t *testing.T) {
 		require.Equal(t, payload, got)
 		require.True(t, zf.Modified.UTC().Equal(want[zf.Name]), "entry %q modified = %v, want %v", zf.Name, zf.Modified.UTC(), want[zf.Name])
 	}
+}
+
+func TestExtractUploadPropsRecoversSourceCreatedAnd100nsModified(t *testing.T) {
+	srcMod := time.Date(2024, 3, 11, 9, 15, 37, 123456700, time.UTC)
+	srcCr := time.Date(2019, 4, 3, 2, 1, 59, 654321000, time.UTC)
+	pre1970 := time.Date(1969, 12, 31, 23, 59, 59, 500000000, time.UTC)
+	epoch0 := time.Unix(0, 0).UTC()
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	entries := []struct {
+		name string
+		mod  time.Time
+		cr   *time.Time
+	}{
+		{name: "with-birth.txt", mod: srcMod, cr: &srcCr},
+		{name: "epoch0.txt", mod: epoch0, cr: nil},
+		{name: "pre1970.txt", mod: pre1970, cr: nil},
+	}
+	for _, e := range entries {
+		h := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		fs.ApplyZipTimestamps(h, e.mod, e.cr)
+		w, err := zw.CreateHeader(h)
+		require.NoError(t, err)
+		_, err = w.Write([]byte("payload-" + e.name))
+		require.NoError(t, err)
+	}
+	require.NoError(t, zw.Close())
+
+	got := make(map[string]*fs.UploadProps)
+	err := (archives.Zip{}).Extract(t.Context(), bytes.NewReader(buf.Bytes()), func(_ context.Context, f archives.FileInfo) error {
+		uri, err := fs.NewUriFromString("cloudreve://my/" + f.NameInArchive)
+		require.NoError(t, err)
+		got[f.NameInArchive] = extractUploadProps(uri, f)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+
+	require.NotNil(t, got["with-birth.txt"].LastModified)
+	require.True(t, got["with-birth.txt"].LastModified.Equal(srcMod))
+	require.True(t, got["with-birth.txt"].LastModifiedIsSource)
+	require.NotNil(t, got["with-birth.txt"].SourceCreatedAt)
+	require.True(t, got["with-birth.txt"].SourceCreatedAt.Equal(srcCr))
+
+	require.NotNil(t, got["epoch0.txt"].LastModified)
+	require.True(t, got["epoch0.txt"].LastModified.Equal(epoch0))
+	require.True(t, got["epoch0.txt"].LastModifiedIsSource)
+	require.Nil(t, got["epoch0.txt"].SourceCreatedAt)
+
+	require.NotNil(t, got["pre1970.txt"].LastModified)
+	require.True(t, got["pre1970.txt"].LastModified.Equal(pre1970))
+	require.True(t, got["pre1970.txt"].LastModifiedIsSource)
+	require.Nil(t, got["pre1970.txt"].SourceCreatedAt)
 }

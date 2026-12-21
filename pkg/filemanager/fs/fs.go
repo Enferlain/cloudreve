@@ -396,6 +396,13 @@ type (
 	FileTimestampInfo interface {
 		SourceCreatedAt() *time.Time
 		LastModifiedIsSource() bool
+		LastModifiedUnknown() bool
+	}
+
+	// FileVersionTimestampInfo is optionally implemented by fs.File values that
+	// expose per-version recorded logical modification timestamps.
+	FileVersionTimestampInfo interface {
+		VersionTimestamp(entityID int) (modifiedAt time.Time, isSource bool, known bool)
 	}
 
 	StatelessPrepareUploadService struct {

@@ -248,11 +248,15 @@ func (m *manager) compressFileToArchive(ctx context.Context, parent string, file
 		Name:               zipName,
 		UncompressedSize64: uint64(file.Size()),
 	}
+	modified := file.UpdatedAt()
 	var sourceCreated *time.Time
 	if tsInfo, ok := file.(fs.FileTimestampInfo); ok {
 		sourceCreated = tsInfo.SourceCreatedAt()
+		if tsInfo.LastModifiedUnknown() {
+			modified = time.Time{}
+		}
 	}
-	fs.ApplyZipTimestamps(header, file.UpdatedAt(), sourceCreated)
+	fs.ApplyZipTimestamps(header, modified, sourceCreated)
 
 	if !compression {
 		header.Method = zip.Store
@@ -406,11 +410,15 @@ func (m *manager) spoolEntry(ctx context.Context, job createArchiveJob) archiveE
 		CompressedSize64:   uint64(cw.n),
 		UncompressedSize64: uint64(job.file.Size()),
 	}
+	modified := job.file.UpdatedAt()
 	var sourceCreated *time.Time
 	if tsInfo, ok := job.file.(fs.FileTimestampInfo); ok {
 		sourceCreated = tsInfo.SourceCreatedAt()
+		if tsInfo.LastModifiedUnknown() {
+			modified = time.Time{}
+		}
 	}
-	fs.ApplyZipTimestamps(res.header, job.file.UpdatedAt(), sourceCreated)
+	fs.ApplyZipTimestamps(res.header, modified, sourceCreated)
 	res.tmpPath = tmp.Name()
 	return res
 }

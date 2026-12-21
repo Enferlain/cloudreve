@@ -1204,7 +1204,13 @@ func (f *fileClient) UpgradePlaceholder(ctx context.Context, file *ent.File, mod
 			effectiveModified = modifiedAt.UTC()
 			isSource = opt.LastModifiedIsSource
 		}
-		props := recordFileVersionTimestamp(file.Props, placeholder.ID, effectiveModified, isSource, opt.SourceCreatedAt)
+		baseProps := file.Props
+		if file.PrimaryEntity != 0 && file.PrimaryEntity != placeholder.ID {
+			// Preserve a legacy primary version's known logical timestamp
+			// before the first replacement under this implementation.
+			baseProps = snapshotLegacyVersionTimestamp(baseProps, file.PrimaryEntity, file.UpdatedAt)
+		}
+		props := recordFileVersionTimestamp(baseProps, placeholder.ID, effectiveModified, isSource, opt.SourceCreatedAt)
 		stm := f.client.File.UpdateOne(file).
 			SetSize(placeholder.Size).
 			SetPrimaryEntity(placeholder.ID).
@@ -1221,31 +1227,42 @@ func (f *fileClient) UpgradePlaceholder(ctx context.Context, file *ent.File, mod
 }
 
 func (f *fileClient) SetPrimaryEntity(ctx context.Context, file *ent.File, entity *ent.Entity) error {
+	if file.PrimaryEntity == entity.ID && file.Size == entity.Size {
+		return nil
+	}
 	stm := f.client.File.UpdateOne(file).
 		SetPrimaryEntity(entity.ID).
 		SetSize(entity.Size)
+	// Preserve the outgoing version's known logical timestamp before switching
+	// away (unless it was already marked LastModifiedUnknown).
+	props := file.Props
+	if file.PrimaryEntity != 0 && file.PrimaryEntity != entity.ID {
+		props = snapshotLegacyVersionTimestamp(props, file.PrimaryEntity, file.UpdatedAt)
+	}
 	// Restore this logical file's own recorded modification timestamp for the
 	// selected version when available; never substitute time.Now() or another
 	// file's timestamp on a shared entity.
 	key := strconv.Itoa(entity.ID)
-	if file.Props != nil && file.Props.VersionModifiedAt != nil {
-		if ts, ok := file.Props.VersionModifiedAt[key]; ok {
-			props := cloneFileProps(file.Props)
-			props.LastModifiedIsSource = props.VersionModifiedIsSource[key]
-			stm.SetUpdatedAt(ts).SetProps(props)
+	if props != nil && props.VersionModifiedAt != nil {
+		if ts, ok := props.VersionModifiedAt[key]; ok {
+			updatedProps := cloneFileProps(props)
+			updatedProps.LastModifiedIsSource = updatedProps.VersionModifiedIsSource[key]
+			updatedProps.LastModifiedUnknown = false
+			stm.SetUpdatedAt(ts).SetProps(updatedProps)
 			file.UpdatedAt = ts
-			file.Props = props
+			file.Props = updatedProps
 			return stm.Exec(ctx)
 		}
 	}
 	// Legacy version without a recorded timestamp: leave files.updated_at
-	// untouched and clear source provenance so it is never misrepresented.
-	if file.Props != nil && file.Props.LastModifiedIsSource {
-		props := cloneFileProps(file.Props)
-		props.LastModifiedIsSource = false
-		stm.SetProps(props)
-		file.Props = props
-	}
+	// untouched for DB/API compatibility, clear source provenance, and mark
+	// LastModifiedUnknown so clients never present an unrelated date as this
+	// version's original timestamp.
+	updatedProps := cloneFileProps(props)
+	updatedProps.LastModifiedIsSource = false
+	updatedProps.LastModifiedUnknown = true
+	stm.SetProps(updatedProps)
+	file.Props = updatedProps
 	return stm.Exec(ctx)
 }
 

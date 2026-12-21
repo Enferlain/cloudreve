@@ -233,14 +233,21 @@ func (m *CreateArchiveTask) listEntitiesAndSendToSlave(ctx context.Context, dep 
 				return
 			}
 
+			modified := f.UpdatedAt().UTC()
+			modifiedUnknown := false
 			var sourceCreated *time.Time
 			if tsInfo, ok := f.(fs.FileTimestampInfo); ok {
 				sourceCreated = tsInfo.SourceCreatedAt()
+				if tsInfo.LastModifiedUnknown() {
+					modified = time.Time{}
+					modifiedUnknown = true
+				}
 			}
 			payload.Entities = append(payload.Entities, SlaveCreateArchiveEntity{
 				Entity:          entityModel,
 				Path:            name,
-				Modified:        f.UpdatedAt().UTC(),
+				Modified:        modified,
+				ModifiedUnknown: modifiedUnknown,
 				SourceCreatedAt: sourceCreated,
 			})
 			if _, ok := payload.Policies[e.PolicyID()]; !ok {
@@ -535,6 +542,7 @@ type (
 		Entity          *ent.Entity `json:"entity"`
 		Path            string      `json:"path"`
 		Modified        time.Time   `json:"modified,omitempty"`
+		ModifiedUnknown bool        `json:"modified_unknown,omitempty"`
 		SourceCreatedAt *time.Time  `json:"source_created_at,omitempty"`
 	}
 	SlaveCreateArchiveTaskState struct {
@@ -645,9 +653,10 @@ func (t *SlaveCreateArchiveTask) Do(ctx context.Context) (task.Status, error) {
 		}
 
 		// Write to zip file using the logical file timestamp (falling back to
-		// entity.UpdatedAt() only for legacy queued payloads lacking Modified).
+		// entity.UpdatedAt() only for legacy queued payloads lacking Modified,
+		// never when ModifiedUnknown is explicitly set).
 		modified := e.Modified
-		if modified.IsZero() {
+		if modified.IsZero() && !e.ModifiedUnknown {
 			modified = entity.UpdatedAt()
 		}
 		header := &zip.FileHeader{

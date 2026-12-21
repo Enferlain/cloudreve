@@ -36,6 +36,12 @@ pub struct FileResponse {
     pub permission: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_created_at: Option<String>,
+    #[serde(default)]
+    pub last_modified_is_source: bool,
+    #[serde(default)]
+    pub last_modified_unknown: bool,
     pub size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, String>>,

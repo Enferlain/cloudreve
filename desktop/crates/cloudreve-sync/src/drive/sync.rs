@@ -42,6 +42,129 @@ use std::{
 use tokio::task;
 use uuid::Uuid;
 
+const NTFS_EPOCH_DIFF_SECS: i128 = 11_644_473_600;
+
+/// Parses an RFC3339 timestamp string into an `nt_time::FileTime` preserving
+/// full 100ns precision, including Unix epoch 0 and pre-1970 timestamps.
+pub(crate) fn parse_rfc3339_to_filetime(s: &str) -> Result<FileTime> {
+    let dt = DateTime::parse_from_rfc3339(s).context("invalid RFC3339 timestamp")?;
+    let total_ticks = (dt.timestamp() as i128 + NTFS_EPOCH_DIFF_SECS) * 10_000_000
+        + (dt.timestamp_subsec_nanos() as i128 / 100);
+    if total_ticks < 0 || total_ticks > u64::MAX as i128 {
+        anyhow::bail!("timestamp out of NTFS FileTime range: {s}");
+    }
+    Ok(FileTime::new(total_ticks as u64))
+}
+
+/// Parses an RFC3339 timestamp string into `std::time::SystemTime` preserving
+/// sub-second precision, including epoch 0 and pre-1970 timestamps.
+pub(crate) fn parse_rfc3339_to_system_time(s: &str) -> Result<SystemTime> {
+    let dt = DateTime::parse_from_rfc3339(s).context("invalid RFC3339 timestamp")?;
+    let secs = dt.timestamp();
+    let nanos = dt.timestamp_subsec_nanos().min(999_999_999);
+    if secs >= 0 {
+        Ok(SystemTime::UNIX_EPOCH + std::time::Duration::new(secs as u64, nanos))
+    } else {
+        let neg_secs = (-secs) as u64;
+        if nanos == 0 {
+            Ok(SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(neg_secs))
+        } else {
+            Ok(SystemTime::UNIX_EPOCH
+                - std::time::Duration::new(neg_secs - 1, 1_000_000_000 - nanos))
+        }
+    }
+}
+
+/// Extracts timestamp provenance and high-precision RFC3339 strings from a
+/// remote `FileResponse` for persistence in the local inventory `props` JSON.
+pub(crate) fn file_timestamp_props(file: &FileResponse) -> Option<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    if !file.updated_at.is_empty() {
+        obj.insert(
+            "updated_at_rfc3339".to_string(),
+            serde_json::Value::String(file.updated_at.clone()),
+        );
+    }
+    if let Some(src_created) = &file.source_created_at {
+        obj.insert(
+            "source_created_at_rfc3339".to_string(),
+            serde_json::Value::String(src_created.clone()),
+        );
+    }
+    if file.last_modified_is_source {
+        obj.insert(
+            "last_modified_is_source".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if file.last_modified_unknown {
+        obj.insert(
+            "last_modified_unknown".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if obj.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(obj))
+    }
+}
+
+/// Resolves exact modification time and optional source creation time from
+/// stored `FileMetadata`, never substituting server `created_at` for a missing
+/// source birth time.
+pub(crate) fn metadata_timestamps_from_props(
+    meta: &FileMetadata,
+) -> Result<(Option<FileTime>, Option<FileTime>)> {
+    let props = meta.props.as_ref().and_then(|v| v.as_object());
+    let unknown = props
+        .and_then(|p| p.get("last_modified_unknown"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mtime = if unknown {
+        None
+    } else if let Some(s) = props
+        .and_then(|p| p.get("updated_at_rfc3339"))
+        .and_then(|v| v.as_str())
+    {
+        Some(parse_rfc3339_to_filetime(s)?)
+    } else {
+        Some(FileTime::from_unix_time(meta.updated_at)?)
+    };
+    let source_created = props
+        .and_then(|p| p.get("source_created_at_rfc3339"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_rfc3339_to_filetime(s).ok());
+    Ok((mtime, source_created))
+}
+
+/// Resolves `SystemTime` modification timestamp from `FileMetadata` props,
+/// returning `None` when `last_modified_unknown` is true so an unrelated date
+/// is never written onto disk.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn metadata_mtime_system_time(meta: &FileMetadata) -> Option<SystemTime> {
+    let props = meta.props.as_ref().and_then(|v| v.as_object());
+    if props
+        .and_then(|p| p.get("last_modified_unknown"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(s) = props
+        .and_then(|p| p.get("updated_at_rfc3339"))
+        .and_then(|v| v.as_str())
+    {
+        return parse_rfc3339_to_system_time(s).ok();
+    }
+    let secs = meta.updated_at;
+    if secs >= 0 {
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64))
+    } else {
+        Some(SystemTime::UNIX_EPOCH - std::time::Duration::from_secs((-secs) as u64))
+    }
+}
+
 pub fn cloud_file_to_placeholder(
     file: &FileResponse,
     _local_path: &PathBuf,
@@ -51,27 +174,31 @@ pub fn cloud_file_to_placeholder(
     let relative_path = remote_path_to_local_relative_path(&file_uri, &remote_path)?;
     tracing::trace!(target: "drive::sync", file_uri = %file_uri.to_string(), remote_path = %remote_path.to_string(), relative_path = %relative_path.to_string_lossy(), "Relative path");
     let primary_entity = OsString::from(file.primary_entity.as_ref().unwrap_or(&String::new()));
-    // Remove leading slash if presented
 
-    // Parse RFC time string to unix timestamp
-    let created_at =
-        FileTime::from_unix_time(file.created_at.parse::<DateTime<Utc>>()?.timestamp())?;
-    let last_modified =
-        FileTime::from_unix_time(file.updated_at.parse::<DateTime<Utc>>()?.timestamp())?;
+    // Use exact 100ns precision from RFC3339; never substitute server
+    // created_at for an unavailable source creation/birth timestamp.
+    let mut meta = match file.file_type == file_type::FOLDER {
+        true => Metadata::directory(),
+        false => Metadata::file(),
+    }
+    .size(file.size as u64);
+
+    if !file.last_modified_unknown {
+        let last_modified = parse_rfc3339_to_filetime(&file.updated_at)?;
+        meta = meta.changed(last_modified).written(last_modified);
+    }
+    if let Some(src_created) = file
+        .source_created_at
+        .as_deref()
+        .and_then(|s| parse_rfc3339_to_filetime(s).ok())
+    {
+        meta = meta.created(src_created);
+    }
 
     tracing::trace!(target: "drive::sync::cloud_file_to_placeholder", relative_path = %relative_path.to_string_lossy(), "Relative path");
 
     Ok(PlaceholderFile::new(relative_path)
-        .metadata(
-            match file.file_type == file_type::FOLDER {
-                true => Metadata::directory(),
-                false => Metadata::file(),
-            }
-            .size(file.size as u64)
-            .changed(last_modified)
-            .written(last_modified)
-            .created(created_at),
-        )
+        .metadata(meta)
         .mark_in_sync()
         .overwrite()
         .blob(primary_entity.into_encoded_bytes()))
@@ -98,7 +225,7 @@ pub fn cloud_file_to_metadata_entry(
     let created_at = file.created_at.parse::<DateTime<Utc>>()?.timestamp();
     let last_modified = file.updated_at.parse::<DateTime<Utc>>()?.timestamp();
 
-    Ok(MetadataEntry::new(
+    let mut entry = MetadataEntry::new(
         drive_id.clone(),
         local_path_str.unwrap(),
         file.file_type == file_type::FOLDER,
@@ -114,7 +241,11 @@ pub fn cloud_file_to_metadata_entry(
             .unwrap_or(&String::new())
             .clone(),
     )
-    .with_metadata(file.metadata.as_ref().unwrap_or(&HashMap::new()).clone()))
+    .with_metadata(file.metadata.as_ref().unwrap_or(&HashMap::new()).clone());
+    if let Some(props) = file_timestamp_props(file) {
+        entry = entry.with_props(props);
+    }
+    Ok(entry)
 }
 
 fn cloud_file_to_metadata_entry_at_path(
@@ -146,6 +277,9 @@ fn cloud_file_to_metadata_entry_at_path(
             .clone(),
     )
     .with_metadata(file.metadata.as_ref().unwrap_or(&HashMap::new()).clone());
+    if let Some(props) = file_timestamp_props(file) {
+        entry = entry.with_props(props);
+    }
     entry.conflict_state = conflict_state;
     Ok(entry)
 }
@@ -432,10 +566,13 @@ fn parse_rfc3339_timestamp(value: &str) -> Option<i64> {
         .map(|datetime| datetime.timestamp())
 }
 
-fn system_time_to_unix_millis(time: SystemTime) -> Option<i64> {
-    time.duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis() as i64)
+pub(crate) fn system_time_to_unix_millis(time: SystemTime) -> Option<i64> {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_millis()).ok(),
+        Err(err) => i64::try_from(err.duration().as_millis())
+            .ok()
+            .and_then(|ms| ms.checked_neg()),
+    }
 }
 
 /// Returns true when the current on-disk state of a local file differs from
@@ -522,11 +659,12 @@ enum RemoteChange {
 
 /// Compares the remote file state against the inventory base state.
 ///
-/// The etag is the primary change signal. When it matches, the entry is
-/// considered unchanged even if the timestamps differ - providers can rewrite
-/// etags or timestamps without touching content, and a parse failure must
-/// never be mistaken for a remote change (which previously caused the remote
-/// version to overwrite and dehydrate local content on every sync).
+/// The etag (`primary_entity`) is the primary change signal. When both sides
+/// carry non-empty etags and they differ, the remote changed due to a content
+/// upload or deliberate version restore — even if the new version carries an
+/// older original source mtime. Conflict protection is preserved by
+/// `plan_file_actions` checking `local_changed` first. When an etag is absent,
+/// `updated_at` ordering keeps the `RemoteChange::Older` rollback guard.
 fn remote_change(remote: &FileResponse, inventory: Option<&FileMetadata>) -> RemoteChange {
     let Some(entry) = inventory else {
         return RemoteChange::Newer;
@@ -534,6 +672,13 @@ fn remote_change(remote: &FileResponse, inventory: Option<&FileMetadata>) -> Rem
 
     let remote_etag = remote.primary_entity.as_deref().unwrap_or("");
     if remote_etag != entry.etag {
+        // When both sides have authoritative entity IDs and they differ, the
+        // remote changed due to a content upload or deliberate version restore
+        // — even if the new version carries an older original source mtime.
+        // Conflict protection is preserved by the caller checking local_changed.
+        if !remote_etag.is_empty() && !entry.etag.is_empty() {
+            return RemoteChange::Newer;
+        }
         let remote_updated_at = parse_rfc3339_timestamp(&remote.updated_at);
         return match remote_updated_at {
             Some(remote_ts) if remote_ts < entry.updated_at => RemoteChange::Older,
@@ -2209,10 +2354,99 @@ mod tests {
     }
 
     #[test]
-    fn remote_change_etag_mismatch_with_older_date_is_older() {
+    fn remote_change_etag_mismatch_with_older_date_is_legitimate_remote_change() {
         let entry = file_metadata("etag-a", 100);
         let remote = file_response(Some("etag-b"), "1970-01-01T00:01:38Z");
+        assert_eq!(remote_change(&remote, Some(&entry)), RemoteChange::Newer);
+    }
+
+    #[test]
+    fn remote_change_missing_etag_with_older_date_is_older() {
+        let entry = file_metadata("", 100);
+        let remote = file_response(None, "1970-01-01T00:01:38Z");
         assert_eq!(remote_change(&remote, Some(&entry)), RemoteChange::Older);
+        let entry_with_etag = file_metadata("etag-a", 100);
+        assert_eq!(
+            remote_change(&remote, Some(&entry_with_etag)),
+            RemoteChange::Older
+        );
+    }
+
+    #[test]
+    fn parse_rfc3339_to_filetime_preserves_100ns_epoch_and_pre_1970() {
+        let ft = parse_rfc3339_to_filetime("2024-03-11T09:15:37.123456700Z").unwrap();
+        let expected_ns = 1_710_148_537_123_456_700i128;
+        let expected_ticks = ((expected_ns / 100) + NTFS_EPOCH_DIFF_SECS * 10_000_000) as u64;
+        assert_eq!(ft.to_raw(), expected_ticks);
+
+        let epoch = parse_rfc3339_to_filetime("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(epoch.to_raw(), (NTFS_EPOCH_DIFF_SECS * 10_000_000) as u64);
+
+        let pre = parse_rfc3339_to_filetime("1969-12-31T23:59:59.500000000Z").unwrap();
+        assert_eq!(
+            pre.to_raw(),
+            ((NTFS_EPOCH_DIFF_SECS - 1) * 10_000_000 + 5_000_000) as u64
+        );
+    }
+
+    #[test]
+    fn file_response_deserializes_source_timestamps_and_provenance() {
+        let json = r#"{
+            "type": 0,
+            "id": "f1",
+            "name": "doc.txt",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2024-03-11T09:15:37.123456700Z",
+            "source_created_at": "2019-04-03T02:01:59.654321000Z",
+            "last_modified_is_source": true,
+            "last_modified_unknown": false,
+            "size": 12,
+            "path": "cloudreve://my/doc.txt",
+            "primary_entity": "etag-1"
+        }"#;
+        let parsed: FileResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.source_created_at.as_deref(),
+            Some("2019-04-03T02:01:59.654321000Z")
+        );
+        assert!(parsed.last_modified_is_source);
+        assert!(!parsed.last_modified_unknown);
+
+        let props = file_timestamp_props(&parsed).unwrap();
+        let meta = FileMetadata {
+            props: Some(props),
+            ..file_metadata("etag-1", 0)
+        };
+        let (mtime, crtime) = metadata_timestamps_from_props(&meta).unwrap();
+        assert!(mtime.is_some());
+        assert!(crtime.is_some());
+        assert_eq!(
+            mtime.unwrap().to_raw(),
+            parse_rfc3339_to_filetime("2024-03-11T09:15:37.123456700Z")
+                .unwrap()
+                .to_raw()
+        );
+        assert_eq!(
+            crtime.unwrap().to_raw(),
+            parse_rfc3339_to_filetime("2019-04-03T02:01:59.654321000Z")
+                .unwrap()
+                .to_raw()
+        );
+
+        // Missing source_created_at must never substitute server created_at.
+        let no_cr = FileResponse {
+            source_created_at: None,
+            last_modified_unknown: true,
+            ..parsed
+        };
+        let no_cr_meta = FileMetadata {
+            props: file_timestamp_props(&no_cr),
+            ..file_metadata("etag-1", 0)
+        };
+        let (unknown_mtime, absent_cr) = metadata_timestamps_from_props(&no_cr_meta).unwrap();
+        assert!(unknown_mtime.is_none());
+        assert!(absent_cr.is_none());
+        assert!(metadata_mtime_system_time(&no_cr_meta).is_none());
     }
 
     #[test]
