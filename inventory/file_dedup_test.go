@@ -6,12 +6,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/enttest"
 	"github.com/cloudreve/Cloudreve/v4/ent/file"
+	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
 	"github.com/cloudreve/Cloudreve/v4/ent/storagepolicy"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
@@ -146,6 +148,106 @@ func TestCreateFileLinkedEntity(t *testing.T) {
 	files := reloaded.QueryFile().AllX(ctx)
 	require.Len(t, files, 1)
 	require.Equal(t, newFile.ID, files[0].ID)
+}
+
+func TestCreateFileLinkedEntityPreservesTimestamps(t *testing.T) {
+	ctx := context.Background()
+	db, err := stdsql.Open("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared&_pragma=foreign_keys(1)")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	rec := &sqlRecorderDriver{Driver: entsql.OpenDB(dialect.SQLite, db)}
+	client := ent.NewClient(ent.Driver(rec))
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	require.NoError(t, client.Schema.Create(ctx))
+
+	fc := NewFileClient(client, conf.SQLiteDB, nil)
+	u, root, p := dedupFixture(t, client, "ts")
+	dirA := client.File.Create().SetName("dirA").SetType(int(types.FileTypeFolder)).SetOwner(u).SetParent(root).SaveX(ctx)
+	dirB := client.File.Create().SetName("dirB").SetType(int(types.FileTypeFolder)).SetOwner(u).SetParent(root).SaveX(ctx)
+
+	entityTime := time.Date(2021, 3, 14, 15, 9, 26, 0, time.UTC)
+	tsA := time.Date(2022, 5, 1, 10, 20, 30, 0, time.UTC)
+	tsB := time.Date(2024, 9, 15, 18, 45, 0, 0, time.UTC)
+
+	const hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	existing := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource("cloudreve/" + hash).
+		SetSize(512).
+		SetHash(hash).
+		SetReferenceCount(1).
+		SetCreatedBy(u.ID).
+		SetStoragePolicyEntities(p.ID).
+		SetUpdatedAt(entityTime).
+		SaveX(ctx)
+	fileA := client.File.Create().
+		SetName("alpha.bin").
+		SetType(int(types.FileTypeFile)).
+		SetOwner(u).
+		SetParent(dirA).
+		SetSize(512).
+		SetPrimaryEntity(existing.ID).
+		SetUpdatedAt(tsA).
+		AddEntities(existing).
+		SaveX(ctx)
+
+	rec.reset()
+	fileB, linked, diff, err := fc.CreateFile(ctx, dirB, &CreateFileParameters{
+		FileType:        types.FileTypeFile,
+		Name:            "beta.bin",
+		StoragePolicyID: p.ID,
+		EntityParameters: &EntityParameters{
+			LinkedEntityID: existing.ID,
+			ModifiedAt:     &tsB,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, existing.ID, linked.ID)
+	require.Equal(t, int64(512), diff[u.ID])
+
+	// Returned file reflects the final updated values.
+	require.Equal(t, existing.ID, fileB.PrimaryEntity)
+	require.Equal(t, int64(512), fileB.Size)
+	require.True(t, fileB.UpdatedAt.Equal(tsB), "returned updated_at = %v, want %v", fileB.UpdatedAt, tsB)
+
+	// Reloaded rows verify independent timestamps and unchanged entity/sibling.
+	reloadedB := client.File.GetX(ctx, fileB.ID)
+	require.True(t, reloadedB.UpdatedAt.Equal(tsB), "reloaded fileB updated_at = %v, want %v", reloadedB.UpdatedAt, tsB)
+	reloadedA := client.File.GetX(ctx, fileA.ID)
+	require.True(t, reloadedA.UpdatedAt.Equal(tsA), "fileA updated_at = %v, want %v", reloadedA.UpdatedAt, tsA)
+	reloadedEntity := client.Entity.GetX(ctx, existing.ID)
+	require.Equal(t, 2, reloadedEntity.ReferenceCount)
+	require.True(t, reloadedEntity.UpdatedAt.Equal(entityTime), "entity updated_at = %v, want %v", reloadedEntity.UpdatedAt, entityTime)
+
+	// Verify exactly one standalone guarded UPDATE entities ran.
+	entityUpdates := 0
+	for _, stmt := range rec.recorded() {
+		lower := strings.ToLower(stmt)
+		if strings.Contains(lower, "update `entities`") {
+			entityUpdates++
+			require.Contains(t, lower, "reference_count")
+			require.Contains(t, lower, ">")
+		}
+	}
+	require.Equal(t, 1, entityUpdates, "expected exactly 1 guarded UPDATE entities; got: %v", rec.recorded())
+
+	// Omitted ModifiedAt defaults to current time without mutating entity or siblings.
+	before := time.Now().Add(-time.Second)
+	fileC, _, diffC, err := fc.CreateFile(ctx, dirB, &CreateFileParameters{
+		FileType:        types.FileTypeFile,
+		Name:            "gamma.bin",
+		StoragePolicyID: p.ID,
+		EntityParameters: &EntityParameters{
+			LinkedEntityID: existing.ID,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(512), diffC[u.ID])
+	require.False(t, fileC.UpdatedAt.Before(before), "expected omitted ModifiedAt to default near now, got %v", fileC.UpdatedAt)
+	require.True(t, client.Entity.GetX(ctx, existing.ID).UpdatedAt.Equal(entityTime))
+	require.True(t, client.File.GetX(ctx, fileA.ID).UpdatedAt.Equal(tsA))
+	require.True(t, client.File.GetX(ctx, fileB.ID).UpdatedAt.Equal(tsB))
+	require.Equal(t, 3, client.Entity.GetX(ctx, existing.ID).ReferenceCount)
 }
 
 type sqlRecorderDriver struct {

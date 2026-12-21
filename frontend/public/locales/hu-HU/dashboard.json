@@ -246,7 +246,7 @@
     "uploadSessionTimeout": "Feltöltési munkamenet érvényességi ideje (másodperc)",
     "uploadSessionDes": "Érvényes feltöltési munkamenet alatt a támogatott tárolási szabályzatoknál a felhasználók folytathatják a befejezetlen feladatokat. A beállítható maximális értéket az egyes tárolási szabályzat-szolgáltatók korlátai határozzák meg.",
     "uploadDedupScope": "Duplikáció-felismerés hatóköre",
-    "uploadDedupScopeDes": "Ha a kliens tartalom-hasht küld, a szerver azonos, már befejezett fájlt keres, és bájtátvitel nélkül azonnal létrehozza a feltöltést.",
+    "uploadDedupScopeDes": "Ha a kliens tartalom-hasht küld, a szerver az azonos tárolt tartalom újrafelhasználásával tárhelyet és hálózati forgalmat takarít meg anélkül, hogy logikai fájlbejegyzéseket törölne — minden feltöltés önálló fájlbejegyzést hoz létre.",
     "uploadDedupScope_off": "Kikapcsolva",
     "uploadDedupScope_offDes": "Nincs duplikáció-felismerés; minden feltöltés továbbítja a bájtokat.",
     "uploadDedupScope_owner": "Ugyanaz a felhasználó",

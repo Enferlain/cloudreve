@@ -311,22 +311,48 @@ export default function UploadProgressBanner({
             })}
           </Typography>
         ) : isCompletedClean ? (
-          <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
-            <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
-              {t("filesUploadedCompact", {
-                count: finishedFiles.toLocaleString(locale),
-                size: sizeToString(progress.succeededSize ?? progress.totalSize),
-              })}
-            </Typography>
-            {settledMetaText && (
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                noWrap
-                sx={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}
-              >
-                {settledMetaText}
+          <Stack spacing={0.35}>
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
+              <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
+                {t("filesUploadedCompact", {
+                  count: finishedFiles.toLocaleString(locale),
+                  size: sizeToString(progress.succeededSize ?? progress.totalSize),
+                })}
               </Typography>
+              {settledMetaText &&
+                (allDedupSoFar ? (
+                  <Tooltip title={t("deduplicatedTooltip")} arrow>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      noWrap
+                      sx={{ fontVariantNumeric: "tabular-nums", flexShrink: 0, cursor: "help" }}
+                    >
+                      {settledMetaText}
+                    </Typography>
+                  </Tooltip>
+                ) : (
+                  <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    noWrap
+                    sx={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}
+                  >
+                    {settledMetaText}
+                  </Typography>
+                ))}
+            </Stack>
+            {!allDedupSoFar && rapidUploadedSize > 0 && (
+              <Tooltip title={t("deduplicatedTooltip")} arrow>
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  noWrap
+                  sx={{ fontVariantNumeric: "tabular-nums", cursor: "help", alignSelf: "flex-start" }}
+                >
+                  {t("deduplicatedSummary", { size: sizeToString(rapidUploadedSize) })}
+                </Typography>
+              </Tooltip>
             )}
           </Stack>
         ) : (
@@ -351,19 +377,30 @@ export default function UploadProgressBanner({
               canceledFiles > 0 ||
               (batchSettled && failedFiles > 0 && !!onRetryFailed)) && (
               <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
-                <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
-                  {networkSpeed > 0 && phase === "transferring"
-                    ? `${sizeToString(networkSpeed)}/s`
-                    : allDedupSoFar
-                      ? t("deduplicatedInstant")
-                      : rapidUploadedSize > 0
-                        ? t("deduplicatedSummary", { size: sizeToString(rapidUploadedSize) })
-                        : canceledFiles > 0
-                          ? t("canceledCount", { count: canceledFiles.toLocaleString(locale) })
-                          : batchSettled
-                            ? settledMetaText
-                            : ""}
-                </Typography>
+                {!(networkSpeed > 0 && phase === "transferring") && (allDedupSoFar || rapidUploadedSize > 0) ? (
+                  <Tooltip title={t("deduplicatedTooltip")} arrow>
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      noWrap
+                      sx={{ fontVariantNumeric: "tabular-nums", cursor: "help" }}
+                    >
+                      {allDedupSoFar
+                        ? t("deduplicatedInstant")
+                        : t("deduplicatedSummary", { size: sizeToString(rapidUploadedSize) })}
+                    </Typography>
+                  </Tooltip>
+                ) : (
+                  <Typography variant="caption" color="text.secondary" noWrap sx={{ fontVariantNumeric: "tabular-nums" }}>
+                    {networkSpeed > 0 && phase === "transferring"
+                      ? `${sizeToString(networkSpeed)}/s`
+                      : canceledFiles > 0
+                        ? t("canceledCount", { count: canceledFiles.toLocaleString(locale) })
+                        : batchSettled
+                          ? settledMetaText
+                          : ""}
+                  </Typography>
+                )}
                 {batchSettled && failedFiles > 0 && onRetryFailed ? (
                   <Button
                     size="small"

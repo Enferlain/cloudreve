@@ -2,13 +2,18 @@ package dbfs
 
 import (
 	"context"
+	stdsql "database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/activityevent"
 	"github.com/cloudreve/Cloudreve/v4/ent/enttest"
 	entfile "github.com/cloudreve/Cloudreve/v4/ent/file"
+	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
 	"github.com/cloudreve/Cloudreve/v4/ent/storagepolicy"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
@@ -177,4 +182,125 @@ func TestPrepareUploadQuotaEvent(t *testing.T) {
 		Where(activityevent.TypeEQ(types.EventUserExceedQuotaNotified)).OnlyX(ctx)
 	require.Equal(t, float64(2048), ev.Extra["size"])
 	require.Equal(t, float64(1024), ev.Extra["capacity"])
+}
+
+func TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete(t *testing.T) {
+	db, err := stdsql.Open("sqlite3", filepath.Join(t.TempDir(), "rapid.db")+"?_fk=1")
+	require.NoError(t, err)
+	db.SetMaxOpenConns(1)
+	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, db)))
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	ctx := context.Background()
+	require.NoError(t, client.Schema.Create(ctx))
+
+	u, _, f := dedupUploadFixture(t, client, "owner", 1<<40)
+	ctx = context.WithValue(ctx, inventory.UserCtx{}, u)
+
+	// Pre-create distinct destination folders so single-connection SQLite
+	// FK enforcement works cleanly (DBFS.PrepareUpload holds a tx while
+	// chained folder creation calls non-tx f.fileClient.QueryMetadata).
+	for _, dir := range []string{"dirA", "dirB", "dirC"} {
+		dirURI, err := fs.NewUriFromString(fs.NewMyUri(hashid.EncodeUserID(f.hasher, u.ID)) + "/" + dir)
+		require.NoError(t, err)
+		_, err = f.Create(ctx, dirURI, types.FileTypeFolder)
+		require.NoError(t, err)
+	}
+
+	tsA := time.Date(2020, 1, 10, 8, 0, 0, 0, time.UTC)
+	tsB := time.Date(2023, 7, 20, 14, 30, 0, 0, time.UTC)
+	tsC := time.Date(2025, 11, 5, 22, 15, 45, 0, time.UTC)
+
+	// 1. Normal upload in dirA/original.flac with tsA.
+	reqA := uploadReq(t, f.hasher, u, "dirA/original.flac", 1024, dedupTestHash)
+	reqA.Props.LastModified = &tsA
+	sessA, err := f.PrepareUpload(ctx, reqA)
+	require.NoError(t, err)
+	require.False(t, sessA.Props.RapidUploaded)
+	fileA, err := f.CompleteUpload(ctx, sessA)
+	require.NoError(t, err)
+	require.True(t, fileA.UpdatedAt().Equal(tsA), "fileA updated_at = %v, want %v", fileA.UpdatedAt(), tsA)
+
+	entityID := sessA.EntityID
+	origEntity := client.Entity.GetX(ctx, entityID)
+	require.Equal(t, 1, origEntity.ReferenceCount)
+	require.True(t, origEntity.UpdatedAt.Equal(tsA), "entity updated_at = %v, want %v", origEntity.UpdatedAt, tsA)
+	require.Equal(t, int64(1024), client.User.GetX(ctx, u.ID).Storage)
+
+	// 2. Rapid upload in dirB/copy1.flac with identical hash/size and tsB.
+	reqB := uploadReq(t, f.hasher, u, "dirB/copy1.flac", 1024, dedupTestHash)
+	reqB.Props.LastModified = &tsB
+	sessB, err := f.PrepareUpload(ctx, reqB)
+	require.NoError(t, err)
+	require.True(t, sessB.Props.RapidUploaded)
+	require.Equal(t, entityID, sessB.EntityID)
+	require.NotNil(t, sessB.Props.LastModified)
+	require.True(t, sessB.Props.LastModified.Equal(tsB))
+
+	// 3. Rapid upload in dirC/copy2.flac with identical hash/size and tsC.
+	reqC := uploadReq(t, f.hasher, u, "dirC/copy2.flac", 1024, dedupTestHash)
+	reqC.Props.LastModified = &tsC
+	sessC, err := f.PrepareUpload(ctx, reqC)
+	require.NoError(t, err)
+	require.True(t, sessC.Props.RapidUploaded)
+	require.Equal(t, entityID, sessC.EntityID)
+	require.NotNil(t, sessC.Props.LastModified)
+	require.True(t, sessC.Props.LastModified.Equal(tsC))
+
+	// Verify all three logical files exist in distinct folders with independent timestamps.
+	rowA := client.File.Query().Where(entfile.ID(sessA.FileID)).WithParent().OnlyX(ctx)
+	rowB := client.File.Query().Where(entfile.ID(sessB.FileID)).WithParent().OnlyX(ctx)
+	rowC := client.File.Query().Where(entfile.ID(sessC.FileID)).WithParent().OnlyX(ctx)
+	require.Equal(t, "original.flac", rowA.Name)
+	require.Equal(t, "dirA", rowA.Edges.Parent.Name)
+	require.True(t, rowA.UpdatedAt.Equal(tsA))
+	require.Equal(t, "copy1.flac", rowB.Name)
+	require.Equal(t, "dirB", rowB.Edges.Parent.Name)
+	require.True(t, rowB.UpdatedAt.Equal(tsB))
+	require.Equal(t, "copy2.flac", rowC.Name)
+	require.Equal(t, "dirC", rowC.Edges.Parent.Name)
+	require.True(t, rowC.UpdatedAt.Equal(tsC))
+	require.Equal(t, entityID, rowA.PrimaryEntity)
+	require.Equal(t, entityID, rowB.PrimaryEntity)
+	require.Equal(t, entityID, rowC.PrimaryEntity)
+
+	// Shared entity timestamp is untouched and refcount/quota reflect 3 logical files.
+	entAfter := client.Entity.GetX(ctx, entityID)
+	require.True(t, entAfter.UpdatedAt.Equal(tsA), "entity updated_at changed: got %v, want %v", entAfter.UpdatedAt, tsA)
+	require.Equal(t, 3, entAfter.ReferenceCount)
+	require.Equal(t, int64(3072), client.User.GetX(ctx, u.ID).Storage)
+
+	// 4. Delete a rapid-uploaded copy (dirB/copy1.flac); original and copy2 stay intact.
+	stale, _, err := f.Delete(ctx, []*fs.URI{reqB.Props.Uri})
+	require.NoError(t, err)
+	require.Empty(t, stale)
+	require.False(t, client.File.Query().Where(entfile.ID(sessB.FileID)).ExistX(ctx))
+	require.True(t, client.File.GetX(ctx, sessA.FileID).UpdatedAt.Equal(tsA))
+	require.True(t, client.File.GetX(ctx, sessC.FileID).UpdatedAt.Equal(tsC))
+	require.Equal(t, entityID, client.File.GetX(ctx, sessA.FileID).PrimaryEntity)
+	require.Equal(t, entityID, client.File.GetX(ctx, sessC.FileID).PrimaryEntity)
+	require.Equal(t, 2, client.Entity.GetX(ctx, entityID).ReferenceCount)
+	require.Equal(t, int64(2048), client.User.GetX(ctx, u.ID).Storage)
+
+	// 5. Delete the original file (dirA/original.flac); copy2 stays intact.
+	stale, _, err = f.Delete(ctx, []*fs.URI{reqA.Props.Uri})
+	require.NoError(t, err)
+	require.Empty(t, stale)
+	require.False(t, client.File.Query().Where(entfile.ID(sessA.FileID)).ExistX(ctx))
+	reloadedC := client.File.Query().Where(entfile.ID(sessC.FileID)).WithParent().OnlyX(ctx)
+	require.Equal(t, "copy2.flac", reloadedC.Name)
+	require.Equal(t, "dirC", reloadedC.Edges.Parent.Name)
+	require.Equal(t, entityID, reloadedC.PrimaryEntity)
+	require.Equal(t, int64(1024), reloadedC.Size)
+	require.True(t, reloadedC.UpdatedAt.Equal(tsC))
+	require.Equal(t, 1, client.Entity.GetX(ctx, entityID).ReferenceCount)
+	require.Equal(t, int64(1024), client.User.GetX(ctx, u.ID).Storage)
+
+	// 6. Delete the final remaining file (dirC/copy2.flac); entity becomes recyclable.
+	stale, _, err = f.Delete(ctx, []*fs.URI{reqC.Props.Uri})
+	require.NoError(t, err)
+	require.Len(t, stale, 1)
+	require.Equal(t, entityID, stale[0].ID())
+	require.Equal(t, 0, client.Entity.GetX(ctx, entityID).ReferenceCount)
+	require.Equal(t, int64(0), client.User.GetX(ctx, u.ID).Storage)
 }

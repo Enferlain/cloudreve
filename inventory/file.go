@@ -1234,9 +1234,12 @@ func (f *fileClient) CreateFile(ctx context.Context, root *ent.File, args *Creat
 		// Guard against racing with entity recycling: execute the conditional
 		// refcount increment as a standalone UPDATE (without AddFile) so Ent
 		// keeps `reference_count > 0` in the UPDATE WHERE clause on PostgreSQL.
+		// Explicitly preserve linked.UpdatedAt so CommonMixin's UpdateDefault
+		// does not overwrite the shared entity's timestamp.
 		n, err := f.client.Entity.Update().
 			Where(entity.ID(linked.ID), entity.ReferenceCountGT(0)).
 			AddReferenceCount(1).
+			SetUpdatedAt(linked.UpdatedAt).
 			Save(ctx)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("failed to link entity: %v", err)
@@ -1244,11 +1247,16 @@ func (f *fileClient) CreateFile(ctx context.Context, root *ent.File, args *Creat
 		if n == 0 {
 			return nil, nil, nil, fmt.Errorf("linked entity %d is no longer referenced", linked.ID)
 		}
-		if err := f.client.Entity.UpdateOneID(linked.ID).AddFile(newFile).Exec(ctx); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to attach linked entity %d to file: %v", linked.ID, err)
+		fileUpdate := f.client.File.UpdateOne(newFile).
+			SetPrimaryEntity(linked.ID).
+			SetSize(linked.Size).
+			AddEntityIDs(linked.ID)
+		if args.EntityParameters.ModifiedAt != nil {
+			fileUpdate.SetUpdatedAt(*args.EntityParameters.ModifiedAt)
 		}
-		if err := f.client.File.UpdateOne(newFile).SetPrimaryEntity(linked.ID).SetSize(linked.Size).Exec(ctx); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to set primary entity: %v", err)
+		newFile, err = fileUpdate.Save(ctx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("failed to attach linked entity %d to file: %v", linked.ID, err)
 		}
 		defaultEntity = linked
 		storageDiff = map[int]int64{newFile.OwnerID: linked.Size}

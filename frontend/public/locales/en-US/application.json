@@ -835,7 +835,7 @@
     "interruptedCount": "{{count}} interrupted",
     "canceledCount": "{{count}} canceled",
     "deduplicatedSummary": "{{size}} deduplicated (0 network bytes)",
-    "deduplicatedTooltip": "These files matched identical content already stored on the server and were linked instantly without re-uploading their bytes. Speed and transferred totals reflect only actual network traffic.",
+    "deduplicatedTooltip": "These files matched identical content already stored on the server. Deduplication saves storage space and network traffic by reusing stored data without removing any file entries—each upload remains its own entry with its own name, folder, and timestamps. Speed and transferred totals reflect only actual network traffic.",
     "deduplicatedInstant": "Instant (deduplicated)",
     "backgroundProcessingNote": "Upload complete. Thumbnails, media metadata, and indexing continue in the background on the server.",
     "finalizingNote": "Waiting for server finalization. Background metadata processing runs separately afterward.",

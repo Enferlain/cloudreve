@@ -126,6 +126,12 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - `pkg/mediameta/music.go`, `pkg/mediameta/music_test.go`, `pkg/filemanager/manager/mediameta.go`: Add `SanitizeText` to ensure extracted media metadata is valid UTF-8 and NUL-free before persistence (preserving valid UTF-8 unchanged and using `U+FFFD` replacement when legacy encoding is unspecified, such as ID3v1, or malformed in ID3v2/Vorbis/MP4).
 - `pkg/dbmigrate/{migrate.go,types.go,verify.go,migrate_test.go}`, `cmd/migrate_pg.go`: Add opt-in `--repair-media-metadata` flag (default remains strict) restricting `U+FFFD` / NUL repair strictly to recognized `music:*` free-text keys (`title`, `album`, `artist`, `album_artists`, `composer`, `genre`) in `metadata.value`, preserving valid values and all rows, verifying every repaired `(id, name)` in PostgreSQL, and reporting IDs/keys/counts without exposing user metadata values.
 
+### 11. Rapid/Deduplicated Upload Timestamp Preservation & UI Clarification (uncommitted)
+- `inventory/file.go` (`CreateFile`, `LinkedEntityID != 0`): Apply `args.EntityParameters.ModifiedAt` via `SetUpdatedAt` on the follow-up `File.UpdateOne` call (preventing `ent/schema/file.go`'s update hook from replacing it with `time.Now()`), attach the M2M link from the `File` side (`AddEntityIDs(linked.ID)` instead of a second `Entity.UpdateOneID`), and pass `SetUpdatedAt(linked.UpdatedAt)` on the standalone guarded `Entity.Update()` refcount bump so `CommonMixin`'s `UpdateDefault(time.Now)` never alters the shared entity's timestamp. Return the saved `*ent.File` so callers see final `PrimaryEntity`, `Size`, and `UpdatedAt`.
+- `pkg/filemanager/fs/dbfs/upload.go` (`PrepareUpload`): Propagate `LastModified: req.Props.LastModified` on the rapid-upload `UploadSession.Props` return path for consistency with normal uploads.
+- `frontend/src/component/Uploader/UploadProgressBanner.tsx`, `frontend/public/locales/{en-US,hu-HU}/{application,dashboard}.json`: Wrap the banner's deduplication labels (both in-progress and completed states, including mixed batches) in the existing `deduplicatedTooltip` and clarify that deduplication saves storage space and network traffic without removing logical file entries.
+- Tests: `inventory/file_dedup_test.go` (`TestCreateFileLinkedEntityPreservesTimestamps`), `pkg/filemanager/fs/dbfs/upload_dedup_test.go` (`TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete`).
+
 ## Rebase Notes
 
 When updating from `upstream/master`:

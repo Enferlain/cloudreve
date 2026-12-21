@@ -246,7 +246,7 @@
     "uploadSessionTimeout": "Upload session TTL (seconds)",
     "uploadSessionDes": "In a valid upload session period, for supported storage policies, users can resume unfinished tasks. The maximum value that can be set is limited by the rules of different storage policy providers.",
     "uploadDedupScope": "Duplicate detection scope",
-    "uploadDedupScopeDes": "When a client sends a content hash, the server looks for an identical completed file and materializes the upload instantly without transferring bytes.",
+    "uploadDedupScopeDes": "When a client sends a content hash, the server reuses identical stored content to save storage space and network traffic without removing logical file entries—each upload still creates its own file entry.",
     "uploadDedupScope_off": "Off",
     "uploadDedupScope_offDes": "No duplicate detection; every upload transfers bytes.",
     "uploadDedupScope_owner": "Same user",

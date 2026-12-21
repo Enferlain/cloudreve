@@ -301,6 +301,7 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 			Props: &fs.UploadProps{
 				Uri:           req.Props.Uri,
 				Size:          req.Props.Size,
+				LastModified:  req.Props.LastModified,
 				RapidUploaded: true,
 			},
 			FileID:         fileId,

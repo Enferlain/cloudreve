@@ -835,7 +835,7 @@
     "interruptedCount": "{{count}} megszakadt",
     "canceledCount": "{{count}} megszakítva",
     "deduplicatedSummary": "{{size}} deduplikálva (0 bájt forgalom)",
-    "deduplicatedTooltip": "Ezek a fájlok megegyeztek a szerveren már tárolt tartalommal, így újrafeltöltés nélkül azonnal hozzá lettek kapcsolva. A sebesség és az átvitt mennyiség csak a tényleges hálózati forgalmat mutatja.",
+    "deduplicatedTooltip": "Ezek a fájlok megegyeztek a szerveren már tárolt tartalommal. A deduplikáció tárhelyet és hálózati forgalmat takarít meg a meglévő adatok újrafelhasználásával anélkül, hogy fájlbejegyzéseket törölne — minden feltöltés önálló bejegyzés marad a saját nevével, mappájával és időbélyegeivel. A sebesség és az átvitt mennyiség csak a tényleges hálózati forgalmat mutatja.",
     "deduplicatedInstant": "Azonnali (deduplikált)",
     "backgroundProcessingNote": "Feltöltés kész. A bélyegképek, metaadatok és indexelés a háttérben futnak tovább a szerveren.",
     "finalizingNote": "Várakozás a szerveroldali véglegesítésre. A háttérbeli metaadat-feldolgozás ezután külön fut.",
