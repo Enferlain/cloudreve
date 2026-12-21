@@ -202,13 +202,13 @@ func (m *manager) CreateArchive(ctx context.Context, uris []*fs.URI, writer io.W
 		}
 	}
 
-	if o.DryRun == nil && o.ArchiveCompression && o.ArchiveWorkers != 1 && len(jobs) > 1 {
+	if o.DryRun == nil && o.DryRunFile == nil && o.ArchiveCompression && o.ArchiveWorkers != 1 && len(jobs) > 1 {
 		return m.createArchiveParallel(ctx, jobs, zipWriter, o)
 	}
 
 	var compressed int64
 	for _, job := range jobs {
-		if err := m.compressFileToArchive(ctx, job.parent, job.file, zipWriter, o.ArchiveCompression, o.DryRun); err != nil {
+		if err := m.compressFileToArchive(ctx, job.parent, job.file, zipWriter, o.ArchiveCompression, o.DryRun, o.DryRunFile); err != nil {
 			failed++
 			m.l.Warning("Failed to compress file %s: %s, skipping it...", job.file.Uri(false), err)
 		}
@@ -227,13 +227,17 @@ func (m *manager) CreateArchive(ctx context.Context, uris []*fs.URI, writer io.W
 }
 
 func (m *manager) compressFileToArchive(ctx context.Context, parent string, file fs.File, zipWriter *zip.Writer,
-	compression bool, dryrun fs.CreateArchiveDryRunFunc) error {
+	compression bool, dryrun fs.CreateArchiveDryRunFunc, dryrunFile fs.CreateArchiveDryRunWithFileFunc) error {
 	es, err := m.GetEntitySource(ctx, file.PrimaryEntityID())
 	if err != nil {
 		return fmt.Errorf("failed to get entity source for file %s: %w", file.Uri(false), err)
 	}
 
 	zipName := filepath.FromSlash(path.Join(parent, file.DisplayName()))
+	if dryrunFile != nil {
+		dryrunFile(zipName, file, es.Entity())
+		return nil
+	}
 	if dryrun != nil {
 		dryrun(zipName, es.Entity())
 		return nil
@@ -394,11 +398,13 @@ func (m *manager) spoolEntry(ctx context.Context, job createArchiveJob) archiveE
 	res.header = &zip.FileHeader{
 		Name:               filepath.FromSlash(path.Join(job.parent, job.file.DisplayName())),
 		Method:             zip.Deflate,
-		Modified:           job.file.UpdatedAt(),
 		CRC32:              crc.Sum32(),
 		CompressedSize64:   uint64(cw.n),
 		UncompressedSize64: uint64(job.file.Size()),
 	}
+	// Populate DOS ModifiedTime/ModifiedDate as well as Modified because
+	// zipWriter.CreateRaw does not derive DOS fields from Modified alone.
+	res.header.SetModTime(job.file.UpdatedAt())
 	res.tmpPath = tmp.Name()
 	return res
 }

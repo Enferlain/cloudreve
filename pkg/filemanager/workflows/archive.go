@@ -226,7 +226,7 @@ func (m *CreateArchiveTask) listEntitiesAndSendToSlave(ctx context.Context, dep 
 	masterKey, _ := dep.MasterEncryptKeyVault(ctx).GetMasterKey(ctx)
 
 	failed, err := fm.CreateArchive(ctx, uris, io.Discard,
-		fs.WithDryRun(func(name string, e fs.Entity) {
+		fs.WithDryRunFile(func(name string, f fs.File, e fs.Entity) {
 			entityModel, err := decryptEntityKeyIfNeeded(masterKey, e.Model())
 			if err != nil {
 				m.l.Warning("Failed to decrypt entity key for %q: %s", name, err)
@@ -234,8 +234,9 @@ func (m *CreateArchiveTask) listEntitiesAndSendToSlave(ctx context.Context, dep 
 			}
 
 			payload.Entities = append(payload.Entities, SlaveCreateArchiveEntity{
-				Entity: entityModel,
-				Path:   name,
+				Entity:   entityModel,
+				Path:     name,
+				Modified: f.UpdatedAt(),
 			})
 			if _, ok := payload.Policies[e.PolicyID()]; !ok {
 				policy, err := storagePolicyClient.GetPolicyByID(ctx, e.PolicyID())
@@ -526,8 +527,9 @@ func (m *CreateArchiveTask) Summarize(hasher hashid.Encoder) *queue.Summary {
 
 type (
 	SlaveCreateArchiveEntity struct {
-		Entity *ent.Entity `json:"entity"`
-		Path   string      `json:"path"`
+		Entity   *ent.Entity `json:"entity"`
+		Path     string      `json:"path"`
+		Modified time.Time   `json:"modified,omitempty"`
 	}
 	SlaveCreateArchiveTaskState struct {
 		Entities       []SlaveCreateArchiveEntity `json:"entities"`
@@ -636,10 +638,15 @@ func (t *SlaveCreateArchiveTask) Do(ctx context.Context) (task.Status, error) {
 			continue
 		}
 
-		// Write to zip file
+		// Write to zip file using the logical file timestamp (falling back to
+		// entity.UpdatedAt() only for legacy queued payloads lacking Modified).
+		modified := e.Modified
+		if modified.IsZero() {
+			modified = entity.UpdatedAt()
+		}
 		header := &zip.FileHeader{
 			Name:               e.Path,
-			Modified:           entity.UpdatedAt(),
+			Modified:           modified,
 			UncompressedSize64: uint64(entity.Size()),
 			Method:             zip.Deflate,
 		}

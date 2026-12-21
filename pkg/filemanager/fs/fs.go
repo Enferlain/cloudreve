@@ -344,6 +344,7 @@ type (
 		ProgressFunc
 		MaxArchiveSize  int64
 		DryRun          CreateArchiveDryRunFunc
+		DryRunFile      CreateArchiveDryRunWithFileFunc
 		Policy          *ent.StoragePolicy
 		Node            StatelessUploadManager
 		StatelessUserID int
@@ -381,7 +382,8 @@ type (
 
 	HookType int
 
-	CreateArchiveDryRunFunc func(name string, e Entity)
+	CreateArchiveDryRunFunc         func(name string, e Entity)
+	CreateArchiveDryRunWithFileFunc func(name string, f File, e Entity)
 
 	StatelessPrepareUploadService struct {
 		UploadRequest *UploadRequest `json:"upload_request" binding:"required"`
@@ -639,6 +641,14 @@ func WithMaxArchiveSize(s int64) Option {
 func WithDryRun(b CreateArchiveDryRunFunc) Option {
 	return OptionFunc(func(o *FsOption) {
 		o.DryRun = b
+	})
+}
+
+// WithDryRunFile is like WithDryRun but also supplies the logical file entry
+// so callers (e.g. slave archive tasks) can preserve logical file timestamps.
+func WithDryRunFile(b CreateArchiveDryRunWithFileFunc) Option {
+	return OptionFunc(func(o *FsOption) {
+		o.DryRunFile = b
 	})
 }
 
