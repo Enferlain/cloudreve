@@ -293,6 +293,12 @@ type (
 		// arbitrary-range uploads (e.g. WebDAV Content-Range PUTs). Used to
 		// trigger CompleteUpload only after the whole file is covered.
 		RangesReceived [][2]int64
+		// Finalizing is true while a worker is actively running CompleteUpload
+		// for this session. Cleared on error so subsequent retries re-attempt
+		// completion instead of returning a false 200 OK.
+		Finalizing bool
+		// Completed is true once CompleteUpload has committed to the database.
+		Completed bool
 	}
 
 	// UploadProps properties of an upload session/request.
@@ -319,8 +325,12 @@ type (
 		EncryptionSupported []types.Cipher
 		ClientSideEncrypted bool // Whether the file stream is already encrypted by client side.
 		// Hash is the client-asserted sha256 of the file content, used for
-		// duplicate detection and instant upload. Stored on the entity.
+		// duplicate detection and instant upload. Stored on the entity and
+		// verified server-side on completion before becoming dedup-eligible.
 		Hash string
+		// HashVerified is set strictly server-side after verifying stored bytes
+		// against Hash.
+		HashVerified bool
 		// RapidUploaded marks a session whose file was materialized from an
 		// existing identical entity — no transfer is needed.
 		RapidUploaded bool
@@ -897,6 +907,10 @@ type (
 		IndexToRename      []IndexDiffRenameDetails
 		IndexToDelete      []int
 		IndexToUpdate      []IndexDiffUpdateDetails
+		// StaleEntityIDs lists newly orphaned entity IDs produced by a
+		// committed replacement/overwrite so physical recycling runs strictly
+		// after the database transaction commits.
+		StaleEntityIDs []int
 	}
 	IndexDiffUpdateDetails struct {
 		Uri      URI
@@ -958,5 +972,8 @@ func (i *IndexDiff) Merge(d *IndexDiff) {
 	}
 	if len(d.IndexToUpdate) > 0 {
 		i.IndexToUpdate = append(i.IndexToUpdate, d.IndexToUpdate...)
+	}
+	if len(d.StaleEntityIDs) > 0 {
+		i.StaleEntityIDs = append(i.StaleEntityIDs, d.StaleEntityIDs...)
 	}
 }

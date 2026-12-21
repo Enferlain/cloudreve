@@ -166,7 +166,24 @@ func (m *manager) Rename(ctx context.Context, path *fs.URI, newName string) (fs.
 
 func (m *manager) MoveOrCopy(ctx context.Context, src []*fs.URI, dst *fs.URI, isCopy bool) error {
 	indexDiff, err := m.fs.MoveOrCopy(ctx, src, dst, isCopy)
+	if indexDiff != nil && len(indexDiff.StaleEntityIDs) > 0 {
+		// Queue physical recycling strictly after DBFS committed the move/copy
+		// replacement transaction (even if another item in the batch skipped/failed).
+		for _, chunk := range lo.Chunk(indexDiff.StaleEntityIDs, staleEntityRecycleBatchSize) {
+			t, qErr := newExplicitEntityRecycleTask(ctx, chunk)
+			if qErr != nil {
+				m.l.Warning("Failed to create explicit entity recycle task after overwrite: %s", qErr)
+				continue
+			}
+			if qErr := m.dep.EntityRecycleQueue(ctx).QueueTask(ctx, t); qErr != nil {
+				m.l.Warning("Failed to queue explicit entity recycle task after overwrite: %s", qErr)
+			}
+		}
+	}
 	if err != nil {
+		if indexDiff != nil && (len(indexDiff.IndexToDelete) > 0 || len(indexDiff.IndexToCopy) > 0) {
+			m.processIndexDiff(ctx, indexDiff)
+		}
 		return err
 	}
 
@@ -277,6 +294,9 @@ func (m *manager) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option)
 		dbfs.WithDeleteBatchCallback(onBatch),
 	)
 	if err != nil {
+		if indexDiff != nil && (len(indexDiff.IndexToDelete) > 0 || len(indexDiff.IndexToCopy) > 0) {
+			m.processIndexDiff(ctx, indexDiff)
+		}
 		return err
 	}
 

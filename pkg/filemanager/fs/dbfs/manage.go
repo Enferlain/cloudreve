@@ -577,6 +577,7 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 	ae := serializer.NewAggregateError()
 	fileNavGroup := make(map[Navigator][]*File)
 	navOf := make(map[*File]Navigator)
+	callerURI := make(map[*File]string)
 	dstRootPath := destination.Uri(true)
 	ctx = context.WithValue(ctx, inventory.LoadFileEntity{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadFileMetadata{}, true)
@@ -633,6 +634,7 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 
 		targets = append(targets, target)
 		navOf[target] = navigator
+		callerURI[target] = p.String()
 		if isCopy {
 			if _, ok := fileNavGroup[navigator]; !ok {
 				fileNavGroup[navigator] = make([]*File, 0)
@@ -641,48 +643,65 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 		}
 	}
 
-	// Resolve name conflicts against existing destination children before
-	// locking: skip drops the colliding target, overwrite deletes the
-	// colliding destination object first (#3159).
-	if mode := moveConflictMode(ctx); mode != "" && len(targets) > 0 {
-		targets, fileNavGroup = f.resolveMoveConflicts(ctx, targets, navOf, destination, isCopy, mode, ae)
-	}
-
 	indexDiff := &fs.IndexDiff{}
+	mode := moveConflictMode(ctx)
 	if len(targets) > 0 {
-		// Lock all targets
-		lockTargets := lo.Map(targets, func(value *File, key int) *LockByPath {
-			return &LockByPath{value.Uri(true), value, value.Type(), ""}
-		})
-
-		// Lock destination
+		// Lock all targets and destination paths before checking or resolving
+		// conflicts so replacement is serialized and atomic.
 		dstBase := destination.Uri(true)
-		dstLockTargets := lo.Map(targets, func(value *File, key int) *LockByPath {
-			return &LockByPath{dstBase.Join(value.Name()), destination, value.Type(), ""}
-		})
+		seenLocks := make(map[string]struct{}, len(targets)*2)
 		allLockTargets := make([]*LockByPath, 0, len(targets)*2)
-		if !isCopy {
-			// For moving files from trash bin, also lock the dst with restored name.
-			dstRestoreTargets := lo.FilterMap(targets, func(value *File, key int) (*LockByPath, bool) {
-				if _, ok := value.Metadata()[MetadataRestoreUri]; ok {
-					return &LockByPath{dstBase.Join(value.DisplayName()), destination, value.Type(), ""}, true
-				}
-				return nil, false
-			})
-			allLockTargets = append(allLockTargets, lockTargets...)
-			allLockTargets = append(allLockTargets, dstRestoreTargets...)
+		addLock := func(lb *LockByPath) {
+			key := lb.Uri.String()
+			if _, dup := seenLocks[key]; dup {
+				return
+			}
+			seenLocks[key] = struct{}{}
+			allLockTargets = append(allLockTargets, lb)
 		}
-		allLockTargets = append(allLockTargets, dstLockTargets...)
+		if !isCopy {
+			for _, value := range targets {
+				addLock(&LockByPath{value.Uri(true), value, value.Type(), ""})
+				if _, ok := value.Metadata()[MetadataRestoreUri]; ok {
+					addLock(&LockByPath{dstBase.Join(value.DisplayName()), destination, value.Type(), ""})
+				}
+			}
+		}
+		for _, value := range targets {
+			addLock(&LockByPath{dstBase.Join(value.Name()), destination, value.Type(), ""})
+		}
 		ls, err := f.acquireByPath(ctx, -1, f.user, false, fs.LockApp(fs.ApplicationMoveCopy), allLockTargets...)
 		defer func() { _ = f.Release(ctx, ls) }()
 		if err != nil {
 			return nil, err
 		}
+		ctx = fs.LockSessionToContext(ctx, ls)
 
-		// Start transaction to move files
-		fc, tx, ctx, err := inventory.WithTx(ctx, f.fileClient)
+		// Start transaction before conflict resolution so any overwrite deletion
+		// rolls back atomically if quota, lock, or DB checks fail.
+		fc, tx, txCtx, err := inventory.WithTx(ctx, f.fileClient)
 		if err != nil {
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
+		}
+
+		var (
+			overwrittenFiles []*File
+			overwrittenStale []int
+			overwrittenIndex []int
+		)
+		if mode != "" {
+			var conflictErr error
+			targets, fileNavGroup, overwrittenFiles, overwrittenStale, overwrittenIndex, conflictErr =
+				f.resolveMoveConflictsTx(txCtx, fc, targets, navOf, callerURI, destination, isCopy, mode, ae)
+			if conflictErr != nil {
+				_ = inventory.Rollback(tx)
+				return nil, conflictErr
+			}
+		}
+
+		if len(targets) == 0 {
+			_ = inventory.Rollback(tx)
+			return nil, ae.Aggregate()
 		}
 
 		var (
@@ -691,9 +710,9 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 			indexDiffBatch      *fs.IndexDiff
 		)
 		if isCopy {
-			copiedNewTargetsMap, storageDiff, indexDiffBatch, err = f.copyFiles(ctx, fileNavGroup, destination, fc)
+			copiedNewTargetsMap, storageDiff, indexDiffBatch, err = f.copyFiles(txCtx, fileNavGroup, destination, fc)
 		} else {
-			storageDiff, indexDiffBatch, err = f.moveFiles(ctx, targets, destination, fc, dstNavigator)
+			storageDiff, indexDiffBatch, err = f.moveFiles(txCtx, targets, destination, fc, dstNavigator)
 		}
 
 		if err != nil {
@@ -709,11 +728,20 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 		}
 
 		indexDiff.Merge(indexDiffBatch)
+		if len(overwrittenIndex) > 0 {
+			indexDiff.IndexToDelete = append(indexDiff.IndexToDelete, overwrittenIndex...)
+		}
+		if len(overwrittenStale) > 0 {
+			indexDiff.StaleEntityIDs = append(indexDiff.StaleEntityIDs, overwrittenStale...)
+		}
 		tx.AppendStorageDiff(storageDiff)
-		if err := inventory.CommitWithStorageDiff(ctx, tx, f.l, f.userClient); err != nil {
+		if err := inventory.CommitWithStorageDiff(txCtx, tx, f.l, f.userClient); err != nil {
 			return nil, serializer.NewError(serializer.CodeDBError, "Failed to commit move change", err)
 		}
 
+		if len(overwrittenFiles) > 0 {
+			f.emitFileDeleted(ctx, overwrittenFiles...)
+		}
 		for _, target := range targets {
 			if isCopy {
 				copied := copiedNewTargetsMap[target.ID()]
@@ -1096,6 +1124,18 @@ func (f *DBFS) copyFiles(ctx context.Context, targets map[Navigator][]*File, des
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("copy files: failed to destination owner capacity: %w", err)
 	}
+	// Refresh owner storage from DB so stale in-memory user structs cannot
+	// bypass quota enforcement on copy/overwrite.
+	if f.userClient != nil {
+		uc, _ := inventory.InheritTx(ctx, f.userClient)
+		if freshOwner, err := uc.GetByID(ctx, destination.OwnerID()); err == nil {
+			capacity.Used = freshOwner.Storage
+		}
+	}
+	// Account for uncommitted deletions inside the same transaction (e.g.
+	// transactional overwrite replacement) so replacing a file with equal size
+	// does not falsely trip the quota check.
+	capacity.Used += inventory.PendingStorageDiff(ctx, destination.OwnerID())
 
 	dstAncestors := lo.Map(destination.AncestorsChain(), func(item *File, index int) *ent.File {
 		return item.Model
@@ -1242,13 +1282,31 @@ func (f *DBFS) moveFiles(ctx context.Context, targets []*File, destination *File
 }
 
 // resolveMoveConflicts filters or replaces targets whose names collide
-// with existing destination children (#3159). "skip" drops the colliding
-// target with a per-file ErrFileExisted; "overwrite" deletes the
-// colliding destination object through the regular Delete path first.
+// with existing destination children (#3159). Retained as a helper for unit
+// tests; MoveOrCopy calls resolveMoveConflictsTx under locks and inside a DB
+// transaction so failed replacements never destroy source or destination.
 func (f *DBFS) resolveMoveConflicts(ctx context.Context, targets []*File, navOf map[*File]Navigator, destination *File, isCopy bool, mode string, ae *serializer.AggregateError) ([]*File, map[Navigator][]*File) {
+	surviving, group, _, _, _, _ := f.resolveMoveConflictsTx(ctx, f.fileClient, targets, navOf, nil, destination, isCopy, mode, ae)
+	return surviving, group
+}
+
+func (f *DBFS) resolveMoveConflictsTx(ctx context.Context, fc inventory.FileClient, targets []*File, navOf map[*File]Navigator, callerURI map[*File]string, destination *File, isCopy bool, mode string, ae *serializer.AggregateError) ([]*File, map[Navigator][]*File, []*File, []int, []int, error) {
 	surviving := make([]*File, 0, len(targets))
 	group := make(map[Navigator][]*File)
-	dstBase := destination.Uri(true)
+	var (
+		overwrittenFiles []*File
+		overwrittenStale []int
+		overwrittenIndex []int
+	)
+
+	errKey := func(target *File) string {
+		if callerURI != nil {
+			if k := callerURI[target]; k != "" {
+				return k
+			}
+		}
+		return target.Uri(true).String()
+	}
 
 	for _, target := range targets {
 		dstName := target.Name()
@@ -1258,22 +1316,43 @@ func (f *DBFS) resolveMoveConflicts(ctx context.Context, targets []*File, navOf 
 			}
 		}
 
-		_, err := f.fileClient.GetChildFile(ctx, destination.Model, destination.OwnerID(), dstName, false)
+		existing, err := fc.GetChildFile(ctx, destination.Model, destination.OwnerID(), dstName, false)
 		if err != nil && !ent.IsNotFound(err) {
-			ae.Add(target.Uri(true).String(), fmt.Errorf("failed to check destination conflict: %w", err))
+			ae.Add(errKey(target), fmt.Errorf("failed to check destination conflict: %w", err))
 			continue
 		}
 
 		if err == nil {
+			// Moving or copying a file/folder onto itself must NEVER delete it.
+			if existing.ID == target.ID() {
+				ae.Add(errKey(target), fs.ErrNotSupportedAction.WithError(fmt.Errorf("cannot overwrite a file with itself")))
+				continue
+			}
 			// Destination already holds an object under the same name.
 			if mode == MoveConflictSkip {
-				ae.Add(target.Uri(true).String(), fs.ErrFileExisted)
+				ae.Add(errKey(target), fs.ErrFileExisted)
 				continue
 			}
-			if _, _, err := f.Delete(ctx, []*fs.URI{dstBase.Join(dstName)}); err != nil {
-				ae.Add(target.Uri(true).String(), err)
+			existingFile := newFile(destination, existing)
+			existingFile.OwnerModel = destination.Owner()
+			// Delete inside the active transaction without re-entering locks;
+			// physical blob recycling is deferred until after commit via
+			// IndexDiff.StaleEntityIDs. If deletion fails inside an active
+			// transaction, abort immediately so MoveOrCopy rolls back instead
+			// of committing partial descendant deletions.
+			staleEnts, idxDel, err := f.deleteFiles(ctx, []*File{existingFile}, nil, nil)
+			if err != nil {
+				if inventory.InTransaction(ctx) {
+					return nil, nil, nil, nil, nil, err
+				}
+				ae.Add(errKey(target), err)
 				continue
 			}
+			overwrittenFiles = append(overwrittenFiles, existingFile)
+			for _, e := range staleEnts {
+				overwrittenStale = append(overwrittenStale, e.ID())
+			}
+			overwrittenIndex = append(overwrittenIndex, idxDel...)
 		}
 
 		surviving = append(surviving, target)
@@ -1283,5 +1362,5 @@ func (f *DBFS) resolveMoveConflicts(ctx context.Context, targets []*File, navOf 
 		}
 	}
 
-	return surviving, group
+	return surviving, group, overwrittenFiles, overwrittenStale, overwrittenIndex, nil
 }

@@ -105,6 +105,16 @@ func InTransaction(ctx context.Context) bool {
 	return tx != nil && !tx.finished
 }
 
+// PendingStorageDiff returns the uncommitted storage diff accumulated for uid
+// on the active outer transaction (0 if none).
+func PendingStorageDiff(ctx context.Context, uid int) int64 {
+	tx := txFromContext(ctx)
+	if tx == nil || tx.finished || tx.storageDiff == nil {
+		return 0
+	}
+	return tx.storageDiff[uid]
+}
+
 // AfterCompletion runs fn after the outer transaction finishes, including
 // rollback and failed commit. Without an active transaction it runs immediately.
 func AfterCompletion(ctx context.Context, fn func()) {
