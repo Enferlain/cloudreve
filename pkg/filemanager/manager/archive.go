@@ -246,9 +246,13 @@ func (m *manager) compressFileToArchive(ctx context.Context, parent string, file
 	m.l.Debug("Compressing %s to archive...", file.Uri(false))
 	header := &zip.FileHeader{
 		Name:               zipName,
-		Modified:           file.UpdatedAt(),
 		UncompressedSize64: uint64(file.Size()),
 	}
+	var sourceCreated *time.Time
+	if tsInfo, ok := file.(fs.FileTimestampInfo); ok {
+		sourceCreated = tsInfo.SourceCreatedAt()
+	}
+	fs.ApplyZipTimestamps(header, file.UpdatedAt(), sourceCreated)
 
 	if !compression {
 		header.Method = zip.Store
@@ -402,9 +406,11 @@ func (m *manager) spoolEntry(ctx context.Context, job createArchiveJob) archiveE
 		CompressedSize64:   uint64(cw.n),
 		UncompressedSize64: uint64(job.file.Size()),
 	}
-	// Populate DOS ModifiedTime/ModifiedDate as well as Modified because
-	// zipWriter.CreateRaw does not derive DOS fields from Modified alone.
-	res.header.SetModTime(job.file.UpdatedAt())
+	var sourceCreated *time.Time
+	if tsInfo, ok := job.file.(fs.FileTimestampInfo); ok {
+		sourceCreated = tsInfo.SourceCreatedAt()
+	}
+	fs.ApplyZipTimestamps(res.header, job.file.UpdatedAt(), sourceCreated)
 	res.tmpPath = tmp.Name()
 	return res
 }

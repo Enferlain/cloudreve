@@ -233,10 +233,15 @@ func (m *CreateArchiveTask) listEntitiesAndSendToSlave(ctx context.Context, dep 
 				return
 			}
 
+			var sourceCreated *time.Time
+			if tsInfo, ok := f.(fs.FileTimestampInfo); ok {
+				sourceCreated = tsInfo.SourceCreatedAt()
+			}
 			payload.Entities = append(payload.Entities, SlaveCreateArchiveEntity{
-				Entity:   entityModel,
-				Path:     name,
-				Modified: f.UpdatedAt(),
+				Entity:          entityModel,
+				Path:            name,
+				Modified:        f.UpdatedAt().UTC(),
+				SourceCreatedAt: sourceCreated,
 			})
 			if _, ok := payload.Policies[e.PolicyID()]; !ok {
 				policy, err := storagePolicyClient.GetPolicyByID(ctx, e.PolicyID())
@@ -527,9 +532,10 @@ func (m *CreateArchiveTask) Summarize(hasher hashid.Encoder) *queue.Summary {
 
 type (
 	SlaveCreateArchiveEntity struct {
-		Entity   *ent.Entity `json:"entity"`
-		Path     string      `json:"path"`
-		Modified time.Time   `json:"modified,omitempty"`
+		Entity          *ent.Entity `json:"entity"`
+		Path            string      `json:"path"`
+		Modified        time.Time   `json:"modified,omitempty"`
+		SourceCreatedAt *time.Time  `json:"source_created_at,omitempty"`
 	}
 	SlaveCreateArchiveTaskState struct {
 		Entities       []SlaveCreateArchiveEntity `json:"entities"`
@@ -646,10 +652,10 @@ func (t *SlaveCreateArchiveTask) Do(ctx context.Context) (task.Status, error) {
 		}
 		header := &zip.FileHeader{
 			Name:               e.Path,
-			Modified:           modified,
 			UncompressedSize64: uint64(entity.Size()),
 			Method:             zip.Deflate,
 		}
+		fs.ApplyZipTimestamps(header, modified, e.SourceCreatedAt)
 
 		writer, err := zipWriter.CreateHeader(header)
 		if err != nil {
