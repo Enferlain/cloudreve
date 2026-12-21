@@ -165,7 +165,12 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 	var rapidEntity *ent.Entity
 	if !fileExisted && req.ImportFrom == nil && req.Props.Hash != "" &&
 		!policy.Settings.Encryption {
-		if scope := f.settingClient.DBFS(ctx).DedupScope; scope != "off" {
+		scope := f.settingClient.DBFS(ctx).DedupScope
+		// In owner scope, only allow dedup when the uploader IS the folder
+		// owner so collaborators uploading into a shared folder cannot probe
+		// another user's content hashes via rapid_uploaded.
+		allowLookup := scope == "global" || (scope == "owner" && f.user.ID == ancestor.Owner().ID)
+		if allowLookup {
 			candidate, err := f.fileClient.FindEntityByHash(ctx, req.Props.Hash, req.Props.Size, ancestor.Owner().ID, scope == "global")
 			if err != nil && !ent.IsNotFound(err) {
 				return nil, serializer.NewError(serializer.CodeDBError, "Failed to query dedup entity", err)

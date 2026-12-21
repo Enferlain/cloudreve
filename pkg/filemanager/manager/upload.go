@@ -237,11 +237,27 @@ func (m *manager) CreateUploadSession(ctx context.Context, req *fs.UploadRequest
 
 // postProcessRapidUpload resolves the linked entity's real storage policy
 // driver (it may differ from the file's upload policy when dedup matched a
-// cross-policy entity) and queues media-meta / full-text tasks.
+// cross-policy entity) and queues media-meta / full-text tasks with bounded
+// retry on transient errors.
 func (m *manager) postProcessRapidUpload(ctx context.Context, session *fs.UploadSession) {
-	file, err := m.fs.Get(ctx, session.Props.Uri, dbfs.WithFileEntities())
+	var (
+		file fs.File
+		err  error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		file, err = m.fs.Get(ctx, session.Props.Uri, dbfs.WithFileEntities())
+		if err == nil || !inventory.IsTransientDBError(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			m.l.Error("Aborted rapid-upload post-processing for %q: %s", session.Props.Uri, ctx.Err())
+			return
+		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		}
+	}
 	if err != nil {
-		m.l.Warning("Failed to load rapid-uploaded file for post-processing: %s", err)
+		m.l.Error("Failed to load rapid-uploaded file %q for post-processing (file committed, media-meta/index may require rebuild): %s", session.Props.Uri, err)
 		return
 	}
 	entity, found := lo.Find(file.Entities(), func(e fs.Entity) bool {
@@ -253,7 +269,7 @@ func (m *manager) postProcessRapidUpload(ctx context.Context, session *fs.Upload
 	}
 	_, d, err := m.getEntityPolicyDriver(ctx, entity, nil)
 	if err != nil {
-		m.l.Warning("Failed to resolve rapid-upload entity driver: %s", err)
+		m.l.Error("Failed to resolve rapid-upload entity driver for file %d (entity %d): %s", session.FileID, session.EntityID, err)
 		return
 	}
 	m.onNewEntityUploaded(ctx, session, d, file.OwnerID())

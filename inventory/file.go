@@ -1432,6 +1432,7 @@ func (f *fileClient) UnlinkEntity(ctx context.Context, entity *ent.Entity, file 
 		Exec(ctx); err != nil {
 		return nil, fmt.Errorf("failed to unlink entity: %v", err)
 	}
+	entity.ReferenceCount--
 	if file.Props != nil {
 		key := strconv.Itoa(entity.ID)
 		_, hasMod := file.Props.VersionModifiedAt[key]
@@ -1491,6 +1492,11 @@ func (f *fileClient) RemoveStaleEntities(ctx context.Context, file *ent.File) (S
 			RemoveFile(file).
 			AddReferenceCount(-1).Exec(ctx); err != nil {
 			return nil, fmt.Errorf("failed to remove stale entities: %v", err)
+		}
+		for _, e := range entities {
+			if e.ReferenceCount == 1 && e.UploadSessionID != nil {
+				e.ReferenceCount--
+			}
 		}
 	}
 

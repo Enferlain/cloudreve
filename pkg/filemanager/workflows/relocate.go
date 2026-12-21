@@ -360,6 +360,11 @@ func (m *RelocateTask) relocateEntity(ctx context.Context, dep dependency.Dep, f
 		return fmt.Errorf("failed to get destination driver: %w", err)
 	}
 	if err := dstDriver.Put(ctx, req); err != nil {
+		// Best-effort cleanup so a partial/aborted destination write does not
+		// leave an orphaned blob on disk while the entity stays on srcPolicy.
+		if _, derr := dstDriver.Delete(context.WithoutCancel(ctx), savePath); derr != nil {
+			m.l.Warning("Failed to clean up partial destination blob %q of entity %d: %s", savePath, e.ID, derr)
+		}
 		return fmt.Errorf("failed to write to destination policy: %w", err)
 	}
 
