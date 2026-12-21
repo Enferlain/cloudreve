@@ -563,10 +563,12 @@ func (f *fileClient) GetByHashID(ctx context.Context, hashID string) (*ent.File,
 
 func (f *fileClient) SoftDelete(ctx context.Context, file *ent.File) error {
 	newName := uuid.Must(uuid.NewV4())
-	// Rename file to random UUID and make it stale
+	// Rename file to random UUID and make it stale while preserving the
+	// logical file's modification timestamp (avoiding File's update hook).
 	_, err := f.client.File.UpdateOne(file).
 		SetName(newName.String()).
 		ClearParent().
+		SetUpdatedAt(file.UpdatedAt).
 		Save(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to soft delete file %d: %w", file.ID, err)
@@ -634,6 +636,7 @@ func (f *fileClient) RelocateEntity(ctx context.Context, entity *ent.Entity, new
 		SetSource(newSource).
 		SetStoragePolicyEntities(dstPolicyID).
 		SetProps(entity.Props).
+		SetUpdatedAt(entity.UpdatedAt).
 		Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to relocate entity %d to policy %d: %w", entity.ID, dstPolicyID, err)
@@ -643,7 +646,7 @@ func (f *fileClient) RelocateEntity(ctx context.Context, entity *ent.Entity, new
 
 func (f *fileClient) UpdateEntityProps(ctx context.Context, entities ...*ent.Entity) error {
 	for _, e := range entities {
-		if err := f.client.Entity.UpdateOne(e).SetProps(e.Props).Exec(ctx); err != nil {
+		if err := f.client.Entity.UpdateOne(e).SetProps(e.Props).SetUpdatedAt(e.UpdatedAt).Exec(ctx); err != nil {
 			return fmt.Errorf("failed to update props of entity %d: %w", e.ID, err)
 		}
 	}
@@ -787,19 +790,34 @@ func (f *fileClient) DeleteNodes(ctx context.Context, nodes []FileDeleteNode, op
 	var staleEntityIDs []int
 	if len(entities) > 0 {
 		uniqueEntities := lo.Keys(entities)
-		entitiesGrouped := lo.GroupBy(uniqueEntities, func(e int) int {
-			return entities[e]
-		})
+		// Load each entity's current updated_at via Ent's dialect-aware scanner
+		// so refcount/recycle-option updates do not trigger CommonMixin's
+		// UpdateDefault(time.Now) on shared entities.
+		updatedAtByID := make(map[int]time.Time, len(uniqueEntities))
+		entityPageGroups, _ := f.batchInConditionEntityID(math.MaxInt, 10, 1, uniqueEntities)
+		for _, group := range entityPageGroups {
+			rows, err := f.client.Entity.Query().
+				Where(group).
+				Select(entity.FieldID, entity.FieldUpdatedAt).
+				All(ctx)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to load entity timestamps for delete %v: %w", group, err)
+			}
+			for _, row := range rows {
+				updatedAtByID[row.ID] = row.UpdatedAt
+			}
+		}
 
-		for ref, entityGroup := range entitiesGrouped {
-			entityPageGroup, _ := f.batchInConditionEntityID(math.MaxInt, 10, 1, entityGroup)
-			for _, group := range entityPageGroup {
-				if err := f.client.Entity.Update().
-					Where(group).
-					AddReferenceCount(-1 * ref).
-					Exec(ctx); err != nil {
-					return nil, nil, fmt.Errorf("failed to decrease reference count for entities %v: %w", group, err)
-				}
+		for _, id := range uniqueEntities {
+			ref := entities[id]
+			upd := f.client.Entity.Update().
+				Where(entity.ID(id)).
+				AddReferenceCount(-1 * ref)
+			if ts, ok := updatedAtByID[id]; ok {
+				upd.SetUpdatedAt(ts)
+			}
+			if err := upd.Exec(ctx); err != nil {
+				return nil, nil, fmt.Errorf("failed to decrease reference count for entity %d: %w", id, err)
 			}
 		}
 
@@ -819,13 +837,15 @@ func (f *fileClient) DeleteNodes(ctx context.Context, nodes []FileDeleteNode, op
 
 		// 3. Only update recycle options when non-nil (e.g. UnlinkOnly).
 		if options != nil && len(staleEntityIDs) > 0 {
-			pageSize := capPageSize(f.maxSQlParam, math.MaxInt, 10)
-			for _, chunk := range lo.Chunk(staleEntityIDs, max(pageSize, 1)) {
-				if err := f.client.Entity.Update().
-					Where(entity.IDIn(chunk...)).
-					SetProps(options).
-					Exec(ctx); err != nil {
-					return nil, nil, fmt.Errorf("failed to update recycle options for entities %v: %w", chunk, err)
+			for _, id := range staleEntityIDs {
+				upd := f.client.Entity.Update().
+					Where(entity.ID(id)).
+					SetProps(options)
+				if ts, ok := updatedAtByID[id]; ok {
+					upd.SetUpdatedAt(ts)
+				}
+				if err := upd.Exec(ctx); err != nil {
+					return nil, nil, fmt.Errorf("failed to update recycle options for entity %d: %w", id, err)
 				}
 			}
 		}
@@ -904,9 +924,10 @@ func (f *fileClient) DeleteByUser(ctx context.Context, uid int) error {
 }
 
 func (f *fileClient) Delete(ctx context.Context, files []*ent.File, options *types.EntityProps) ([]*ent.Entity, StorageDiff, error) {
-	// 1. Decrease reference count for all entities;
-	// entities stores the relation between its reference count in `files` and entity ID.
+	// 1. Decrease reference count for all entities while preserving each
+	// entity's updated_at (CommonMixin defaults updated_at to time.Now()).
 	entities := make(map[int]int)
+	updatedAtByID := make(map[int]time.Time)
 	// storageReduced stores the relation between owner ID and storage reduced.
 	storageReduced := make(map[int]int64)
 	for _, fi := range files {
@@ -917,25 +938,20 @@ func (f *fileClient) Delete(ctx context.Context, files []*ent.File, options *typ
 
 		for _, e := range fileEntities {
 			entities[e.ID]++
+			updatedAtByID[e.ID] = e.UpdatedAt
 			storageReduced[fi.OwnerID] -= e.Size
 		}
 	}
 
-	// Group entities by their reference count.
 	uniqueEntities := lo.Keys(entities)
-	entitiesGrouped := lo.GroupBy(uniqueEntities, func(e int) int {
-		return entities[e]
-	})
-
-	for ref, entityGroup := range entitiesGrouped {
-		entityPageGroup, _ := f.batchInConditionEntityID(math.MaxInt, 10, 1, entityGroup)
-		for _, group := range entityPageGroup {
-			if err := f.client.Entity.Update().
-				Where(group).
-				AddReferenceCount(-1 * ref).
-				Exec(ctx); err != nil {
-				return nil, nil, fmt.Errorf("failed to decrease reference count for entities %v: %w", group, err)
-			}
+	for _, id := range uniqueEntities {
+		ref := entities[id]
+		if err := f.client.Entity.Update().
+			Where(entity.ID(id)).
+			AddReferenceCount(-1 * ref).
+			SetUpdatedAt(updatedAtByID[id]).
+			Exec(ctx); err != nil {
+			return nil, nil, fmt.Errorf("failed to decrease reference count for entity %d: %w", id, err)
 		}
 	}
 
@@ -953,16 +969,13 @@ func (f *fileClient) Delete(ctx context.Context, files []*ent.File, options *typ
 
 	// 3. Update recycle options for above entities when provided;
 	if options != nil && len(toBeRecycled) > 0 {
-		pageSize := capPageSize(f.maxSQlParam, math.MaxInt, 10)
-		chunks := lo.Chunk(lo.Map(toBeRecycled, func(item *ent.Entity, index int) int {
-			return item.ID
-		}), max(pageSize, 1))
-		for _, chunk := range chunks {
+		for _, item := range toBeRecycled {
 			if err := f.client.Entity.Update().
-				Where(entity.IDIn(chunk...)).
+				Where(entity.ID(item.ID)).
 				SetProps(options).
+				SetUpdatedAt(updatedAtByID[item.ID]).
 				Exec(ctx); err != nil {
-				return nil, nil, fmt.Errorf("failed to update recycle options for entities %v: %w", chunk, err)
+				return nil, nil, fmt.Errorf("failed to update recycle options for entity %d: %w", item.ID, err)
 			}
 		}
 	}
@@ -1007,14 +1020,17 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 		if file.Props != nil && dstMap[file.FileChildren][0].OwnerID == file.OwnerID {
 			stm.SetProps(file.Props)
 		}
+		if !file.UpdatedAt.IsZero() {
+			stm.SetUpdatedAt(file.UpdatedAt)
+		}
 
 		return stm
 	})
 
 	type copyEntityLink struct {
-		batch   predicate.Entity
-		ids     []int
-		newFile *ent.File
+		entities []*ent.Entity
+		ids      []int
+		newFile  *ent.File
 	}
 
 	metadataStm := []*ent.MetadataCreate{}
@@ -1048,25 +1064,26 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 			return nil, nil, fmt.Errorf("failed to get entities of file: %w", err)
 		}
 		seenEntityIDs := make(map[int]struct{}, len(fileEntities))
-		ids := lo.FilterMap(fileEntities, func(entity *ent.Entity, index int) (int, bool) {
+		uniqueEntities := make([]*ent.Entity, 0, len(fileEntities))
+		ids := make([]int, 0, len(fileEntities))
+		for _, e := range fileEntities {
 			// Skip entities that are still uploading
-			if entity.UploadSessionID != nil {
-				return 0, false
+			if e.UploadSessionID != nil {
+				continue
 			}
-			if _, dup := seenEntityIDs[entity.ID]; dup {
-				return 0, false
+			if _, dup := seenEntityIDs[e.ID]; dup {
+				continue
 			}
-			seenEntityIDs[entity.ID] = struct{}{}
-			sizeDiff += entity.Size
-			return entity.ID, true
-		})
-
-		entityBatch, chunks := f.batchInConditionEntityID(math.MaxInt, 10, 1, ids)
-		for i, batch := range entityBatch {
+			seenEntityIDs[e.ID] = struct{}{}
+			sizeDiff += e.Size
+			uniqueEntities = append(uniqueEntities, e)
+			ids = append(ids, e.ID)
+		}
+		if len(uniqueEntities) > 0 {
 			entityLinks = append(entityLinks, copyEntityLink{
-				batch:   batch,
-				ids:     chunks[i],
-				newFile: newFile,
+				entities: uniqueEntities,
+				ids:      ids,
+				newFile:  newFile,
 			})
 		}
 
@@ -1088,18 +1105,28 @@ func (f *fileClient) Copy(ctx context.Context, args *CopyParameter) (map[int][]*
 		// Guard against racing with entity recycling: execute the conditional
 		// refcount increment as a standalone UPDATE (without AddFile) so Ent
 		// keeps `reference_count > 0` in the UPDATE WHERE clause on PostgreSQL.
-		n, err := f.client.Entity.Update().
-			Where(link.batch, entity.ReferenceCountGT(0)).
-			AddReferenceCount(1).
-			Save(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to copy entity: %w", err)
+		// Explicitly preserve each entity's updated_at to avoid CommonMixin's
+		// UpdateDefault(time.Now).
+		for _, e := range link.entities {
+			n, err := f.client.Entity.Update().
+				Where(entity.ID(e.ID), entity.ReferenceCountGT(0)).
+				AddReferenceCount(1).
+				SetUpdatedAt(e.UpdatedAt).
+				Save(ctx)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to copy entity: %w", err)
+			}
+			if n == 0 {
+				return nil, nil, fmt.Errorf("copied entity link aborted for file %d: entity %d is no longer referenced",
+					link.newFile.ID, e.ID)
+			}
 		}
-		if n != len(link.ids) {
-			return nil, nil, fmt.Errorf("copied entity link aborted for file %d: %d of %d entities are no longer referenced",
-				link.newFile.ID, len(link.ids)-n, len(link.ids))
-		}
-		if err := f.client.Entity.Update().Where(link.batch).AddFile(link.newFile).Exec(ctx); err != nil {
+		// Attach M2M links from the File side so no second UPDATE entities runs,
+		// preserving newFile.UpdatedAt as well.
+		if err := f.client.File.UpdateOne(link.newFile).
+			AddEntityIDs(link.ids...).
+			SetUpdatedAt(link.newFile.UpdatedAt).
+			Exec(ctx); err != nil {
 			return nil, nil, fmt.Errorf("failed to attach copied entities to file %d: %w", link.newFile.ID, err)
 		}
 	}
@@ -1326,7 +1353,11 @@ func (f *fileClient) CapEntities(ctx context.Context, file *ent.File, owner *ent
 }
 
 func (f *fileClient) UnlinkEntity(ctx context.Context, entity *ent.Entity, file *ent.File, owner *ent.User) (StorageDiff, error) {
-	if err := f.client.Entity.UpdateOne(entity).RemoveFile(file).AddReferenceCount(-1).Exec(ctx); err != nil {
+	if err := f.client.Entity.UpdateOne(entity).
+		RemoveFile(file).
+		AddReferenceCount(-1).
+		SetUpdatedAt(entity.UpdatedAt).
+		Exec(ctx); err != nil {
 		return nil, fmt.Errorf("failed to unlink entity: %v", err)
 	}
 
@@ -1353,20 +1384,20 @@ func (f *fileClient) RemoveStaleEntities(ctx context.Context, file *ent.File) (S
 	}
 
 	sizeReduced := int64(0)
-	ids := lo.FilterMap(entities, func(e *ent.Entity, index int) (int, bool) {
+	stale := make([]*ent.Entity, 0)
+	for _, e := range entities {
 		if e.ReferenceCount == 1 && e.UploadSessionID != nil {
 			sizeReduced += e.Size
-			return e.ID, true
+			stale = append(stale, e)
 		}
+	}
 
-		return 0, false
-	})
-
-	if len(ids) > 0 {
-		if err = f.client.Entity.Update().
-			Where(entity.IDIn(ids...)).
+	for _, e := range stale {
+		if err = f.client.Entity.UpdateOne(e).
 			RemoveFile(file).
-			AddReferenceCount(-1).Exec(ctx); err != nil {
+			AddReferenceCount(-1).
+			SetUpdatedAt(e.UpdatedAt).
+			Exec(ctx); err != nil {
 			return nil, fmt.Errorf("failed to remove stale entities: %v", err)
 		}
 	}
@@ -1424,7 +1455,10 @@ func (f *fileClient) CreateEntity(ctx context.Context, file *ent.File, args *Ent
 
 	diff := map[int]int64{file.OwnerID: created.Size}
 
-	if err := f.client.Entity.UpdateOne(created).AddFile(file).Exec(ctx); err != nil {
+	if err := f.client.File.UpdateOne(file).
+		AddEntityIDs(created.ID).
+		SetUpdatedAt(file.UpdatedAt).
+		Exec(ctx); err != nil {
 		return nil, diff, fmt.Errorf("failed to add file entity: %v", err)
 	}
 
@@ -1432,12 +1466,12 @@ func (f *fileClient) CreateEntity(ctx context.Context, file *ent.File, args *Ent
 }
 
 func (f *fileClient) SetParent(ctx context.Context, files []*ent.File, parent *ent.File) error {
-	groups, _ := f.batchInCondition(math.MaxInt, 10, 1, lo.Map(files, func(file *ent.File, index int) int {
-		return file.ID
-	}))
-	for _, group := range groups {
-		_, err := f.client.File.Update().SetParent(parent).Where(group).Save(ctx)
-		if err != nil {
+	for _, fi := range files {
+		upd := f.client.File.UpdateOne(fi).SetParent(parent)
+		if !fi.UpdatedAt.IsZero() {
+			upd.SetUpdatedAt(fi.UpdatedAt)
+		}
+		if err := upd.Exec(ctx); err != nil {
 			return fmt.Errorf("failed to set parent field: %w", err)
 		}
 	}
@@ -1573,7 +1607,11 @@ func (f *fileClient) CreateFolder(ctx context.Context, root *ent.File, args *Cre
 }
 
 func (f *fileClient) Rename(ctx context.Context, original *ent.File, newName string) (*ent.File, error) {
-	return f.client.File.UpdateOne(original).SetName(newName).Save(ctx)
+	upd := f.client.File.UpdateOne(original).SetName(newName)
+	if !original.UpdatedAt.IsZero() {
+		upd.SetUpdatedAt(original.UpdatedAt)
+	}
+	return upd.Save(ctx)
 }
 
 func (f *fileClient) GetEntitiesByIDs(ctx context.Context, ids []int, page int) ([]*ent.Entity, int, error) {

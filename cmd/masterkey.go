@@ -191,6 +191,7 @@ Warning: This is a critical operation. Make sure to backup your database before 
 
 			err = db.Entity.UpdateOne(ent).
 				SetProps(&newProps).
+				SetUpdatedAt(ent.UpdatedAt).
 				Exec(ctx)
 			if err != nil {
 				logger.Error("Failed to update entity %d: %s", ent.ID, err)
