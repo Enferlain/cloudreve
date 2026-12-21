@@ -21,7 +21,44 @@ vi.mock("./core/errors", () => ({
   },
 }));
 
-import { getAllFileEntriesDetailed } from "./core/utils/helper.ts";
+import { getAllFileEntriesDetailed, getResumeCtx, removeResumeCtx, sha256File } from "./core/utils/helper.ts";
+import Base, { Status } from "./core/uploader/base.ts";
+import { createUploadSession } from "./core/api";
+import { PolicyType } from "../../api/explorer.ts";
+
+vi.mock("./core/api", () => ({
+  createUploadSession: vi.fn(),
+  deleteUploadSession: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("../../redux/store.ts", () => ({
+  store: {
+    getState: () => ({
+      siteConfig: {
+        basic: {
+          config: { upload_dedup: true },
+        },
+      },
+    }),
+  },
+}));
+
+vi.mock("./core/utils/helper.ts", async () => {
+  const actual = await vi.importActual<typeof import("./core/utils/helper.ts")>("./core/utils/helper.ts");
+  return {
+    ...actual,
+    getResumeCtx: vi.fn(),
+    removeResumeCtx: vi.fn(),
+    sha256File: vi.fn(),
+  };
+});
+
+class TestUploader extends Base {
+  public uploadCalled = false;
+  public upload = async () => {
+    this.uploadCalled = true;
+  };
+}
 
 function fakeDirReader(pages: FileSystemEntry[][], failOnPage?: number, errMsg = "permission denied") {
   let i = 0;
@@ -98,5 +135,84 @@ describe("getAllFileEntriesDetailed", () => {
     expect(res.emptyDirs).toEqual(["/just-empty"]);
     expect(res.errors).toEqual([]);
     expect(onProgress).toHaveBeenCalled();
+  });
+});
+
+describe("Base.run browser resume identity verification", () => {
+  const makeUploader = (cached: Record<string, unknown> | null) => {
+    vi.mocked(getResumeCtx).mockReturnValue(cached as never);
+    vi.mocked(removeResumeCtx).mockClear();
+    vi.mocked(createUploadSession).mockReset();
+    vi.mocked(createUploadSession).mockResolvedValue({
+      session_id: "fresh-session",
+      uri: "cloudreve://my/doc.bin",
+      chunk_size: 1024,
+      expires: Date.now() + 3600_000,
+    } as never);
+
+    const file = new File(["new-content"], "doc.bin", { type: "application/octet-stream", lastModified: 1700000000000 });
+    const uploader = new TestUploader(
+      {
+        file,
+        name: "doc.bin",
+        dst: "cloudreve://my",
+        size: file.size,
+        policy: { id: "pol-1", type: PolicyType.local, encryption: false } as never,
+        type: 0 as never,
+      } as never,
+      { logger: { level: 0 } } as never,
+    );
+    return uploader;
+  };
+
+  it("discards cached session when full-content SHA-256 differs", async () => {
+    vi.mocked(sha256File).mockResolvedValue("b".repeat(64));
+    const uploader = makeUploader({
+      sourceSha256: "a".repeat(64),
+      session: { session_id: "stale-session", uri: "cloudreve://my/doc.bin" },
+      chunkProgress: [{ size: 11, loaded: 11, percent: 100 }],
+    });
+
+    await uploader.run();
+
+    expect(removeResumeCtx).toHaveBeenCalledTimes(2); // once for stale ctx, once after finish
+    expect(createUploadSession).toHaveBeenCalledTimes(1);
+    expect(uploader.task.resumed).toBeFalsy();
+    expect(uploader.task.session?.session_id).toBe("fresh-session");
+    expect(uploader.uploadCalled).toBe(true);
+    expect(uploader.status).toBe(Status.finished);
+  });
+
+  it("discards cached session when hashing fails instead of resuming blindly", async () => {
+    vi.mocked(sha256File).mockRejectedValue(new Error("WebCrypto unavailable"));
+    const uploader = makeUploader({
+      sourceSha256: "a".repeat(64),
+      session: { session_id: "stale-session", uri: "cloudreve://my/doc.bin" },
+      chunkProgress: [{ size: 11, loaded: 11, percent: 100 }],
+    });
+
+    await uploader.run();
+
+    expect(removeResumeCtx).toHaveBeenCalled();
+    expect(createUploadSession).toHaveBeenCalledTimes(1);
+    expect(uploader.task.resumed).toBeFalsy();
+    expect(uploader.task.session?.session_id).toBe("fresh-session");
+    expect(uploader.status).toBe(Status.finished);
+  });
+
+  it("discards legacy cached session missing verified sourceSha256", async () => {
+    vi.mocked(sha256File).mockResolvedValue("a".repeat(64));
+    const uploader = makeUploader({
+      session: { session_id: "legacy-session", uri: "cloudreve://my/doc.bin" },
+      chunkProgress: [{ size: 11, loaded: 11, percent: 100 }],
+    });
+
+    await uploader.run();
+
+    expect(removeResumeCtx).toHaveBeenCalled();
+    expect(createUploadSession).toHaveBeenCalledTimes(1);
+    expect(uploader.task.resumed).toBeFalsy();
+    expect(uploader.task.session?.session_id).toBe("fresh-session");
+    expect(uploader.status).toBe(Status.finished);
   });
 });
