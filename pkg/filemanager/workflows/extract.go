@@ -956,29 +956,42 @@ func (m *SlaveExtractArchiveTask) Progress(ctx context.Context) queue.Progresses
 
 // extractUploadProps builds upload metadata for an extracted archive entry,
 // recovering original modification and creation/birth timestamps from ZIP
-// extra fields (NTFS 0x000a / Info-ZIP 0x5455) when present.
+// extra fields (NTFS 0x000a / Info-ZIP 0x5455) when present. Entries with no
+// extended mtime and zero DOS date/time (e.g. LastModifiedUnknown entries
+// archived by Cloudreve) stay nil rather than mistaking the default 1979-11-30
+// DOS sentinel for an original source timestamp.
 func extractUploadProps(savePath *fs.URI, f archives.FileInfo) *fs.UploadProps {
 	var modTime *time.Time
 	var srcCreated *time.Time
 	var extra []byte
+	var isZip bool
+	var dosZero bool
 	switch zh := f.Header.(type) {
 	case kpzip.FileHeader:
+		isZip = true
 		extra = zh.Extra
+		dosZero = zh.ModifiedDate == 0 && zh.ModifiedTime == 0
 	case *kpzip.FileHeader:
 		if zh != nil {
+			isZip = true
 			extra = zh.Extra
+			dosZero = zh.ModifiedDate == 0 && zh.ModifiedTime == 0
 		}
 	case zip.FileHeader:
+		isZip = true
 		extra = zh.Extra
+		dosZero = zh.ModifiedDate == 0 && zh.ModifiedTime == 0
 	case *zip.FileHeader:
 		if zh != nil {
+			isZip = true
 			extra = zh.Extra
+			dosZero = zh.ModifiedDate == 0 && zh.ModifiedTime == 0
 		}
 	}
 	if len(extra) > 0 {
 		modTime, srcCreated = fs.ExtractZipTimestamps(extra)
 	}
-	if modTime == nil && !f.FileInfo.ModTime().IsZero() {
+	if modTime == nil && !(isZip && dosZero) && !f.FileInfo.ModTime().IsZero() {
 		t := f.FileInfo.ModTime().UTC()
 		modTime = &t
 	}

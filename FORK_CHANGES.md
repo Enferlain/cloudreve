@@ -164,7 +164,7 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - `desktop/crates/cloudreve-api/src/models/explorer.rs`, `desktop/crates/cloudreve-sync/src/{uploader/mod.rs,tasks/upload.rs}`: Signed pre-1970 `last_modified` conversion (no clamp to `0`) and `source_created_at` via `meta.created().ok()`.
 - `pkg/filemanager/workflows/lifecycle_pg_test.go`: Expanded with odd-second, 100ns NTFS tick, non-UTC timezone, pre-1970, epoch `0`, missing-timestamp provenance, `source_created_at`, Cloudreve-only metadata non-mutation, version restoration, same-mtime/same-size replacement ETag uniqueness, and real filesystem `os.Chtimes` + `os.Stat` round-trip assertions.
 
-### 14. End-to-End Timestamp Gaps (Uncommitted)
+### 14. End-to-End Timestamp Gaps (`b0ec814a`)
 - **Legacy version preservation & unknown provenance:**
   - `inventory/types/types.go`, `inventory/file_timestamps.go`, `inventory/file.go`, `pkg/filemanager/fs/{fs.go,dbfs/file.go}`, `service/explorer/response.go`: Add `LastModifiedUnknown` on `FileProps`/`FileResponse`, `FileVersionTimestampInfo`, and `ModifiedAt`/`ModifiedIsSource`/`ModifiedUnknown` on `explorer.Entity`. `UpgradePlaceholder` and `SetPrimaryEntity` snapshot the outgoing version's known logical timestamp before moving `primary_entity` (never snapshotting a stale date when already marked `LastModifiedUnknown`).
   - `pkg/filemanager/manager/archive.go`, `pkg/filemanager/workflows/archive.go`: Avoid writing stale `files.updated_at` (or falling back to `entity.UpdatedAt()`) into ZIPs when `LastModifiedUnknown` is true (`SlaveCreateArchiveEntity.ModifiedUnknown`).
@@ -177,6 +177,13 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - **CLI timestamp forwarding/restoration:**
   - `cli/src/platform/files.ts`, `cli/src/commands/transfers.ts`: Capture `mtimeMs` (floor, incl. `0`/negative) and non-zero `birthtimeMs`, persist across transfer checkpoints, forward `last_modified`/`source_created_at` on `uploads.create`, and restore `mtime` via `utimes` on download finish (skipping `last_modified_unknown`).
 - **Tests:** `inventory/file_dedup_test.go` (`TestLegacyVersionTimestampSnapshotAndUnknownDistinction`), `pkg/filemanager/fs/zip_timestamp_test.go` (`TestExtractZipTimestampsInfoZipOnlyAndExternalUnzip` incl. real `unzip` + `python3` NTFS `0x000a`), `pkg/filemanager/workflows/archive_timestamp_test.go` (`TestExtractUploadPropsRecoversSourceCreatedAnd100nsModified`), `pkg/filemanager/workflows/lifecycle_pg_test.go` (real `CreateArchive` → `unzip` + `ExtractArchiveTask` round-trip incl. `source_created_at` and pre-1970), desktop Rust unit & `fuse_mount` tests (verified with Nix OpenSSL 3.5.9), and CLI unit tests in `cli/tests/{commands/transfers.test.ts,platform/files.test.ts}`.
+
+### 15. Signed `0x5455`, Unknown-DOS Extraction, CLI SDK & Windows Verification
+- `pkg/filemanager/fs/zip_timestamp.go`, `pkg/filemanager/fs/zip_timestamp_test.go`: Encode and decode Info-ZIP `0x5455` as signed `int32` Unix seconds (`[MinInt32, MaxInt32]`), supporting representable pre-1970 dates and omitting out-of-range values (pre-1901, post-2038). Added external Info-ZIP `zip` archive interoperability test.
+- `pkg/filemanager/workflows/extract.go`, `pkg/filemanager/workflows/archive_timestamp_test.go`: Do not fall back to `f.FileInfo.ModTime()` when a ZIP header has zero DOS date/time (`ModifiedDate == 0 && ModifiedTime == 0`), so `LastModifiedUnknown` entries archived by Cloudreve never mistake the `1979-11-30` DOS sentinel for an original source timestamp.
+- `cli/src/platform/files.ts`: Pass `Date` objects to `fs/promises.utimes()` because Node.js/libuv treats negative numeric seconds as current time instead of pre-1970 dates.
+- `cli/tests/{commands/context.ts,commands/transfers.test.ts,platform/files.test.ts,contract/sdk-http.test.ts}`: Verified with `bun install --frozen-lockfile` + real `@cloudreve/sdk` v1.1.0 (`last_modified` serialized verbatim; `source_created_at` currently dropped by SDK v1.1.0's hardcoded `requestSpec`; `files.info()` preserves provenance via `v.looseObject`).
+- Verified real Windows 11 NTFS timestamp APIs (`SetLastWriteTimeUtc`/`SetCreationTimeUtc`), Windows 7-Zip (`7z.exe` both directions at 100ns precision incl. pre-1970), and Windows `tar.exe` (libarchive unsigned-`0x5455` year-`2106` quirk on pre-1970 documented in `docs/timestamp-reconciliation.md`).
 
 ## Rebase Notes
 

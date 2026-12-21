@@ -6,7 +6,19 @@ import { parse } from "../../src/program.js";
 export function context(argv: string[] = []) {
   const data: Record<string, unknown> = {};
 
-  const file = {
+  const file: {
+    id: string;
+    name: string;
+    path: string;
+    type: number;
+    size: number;
+    primary_entity: string;
+    created_at: string;
+    updated_at: string;
+    source_created_at?: string;
+    last_modified_is_source?: boolean;
+    last_modified_unknown?: boolean;
+  } = {
     id: "f",
     name: "a",
     path: "cloudreve://my/a",
@@ -264,11 +276,19 @@ export function context(argv: string[] = []) {
       uniqueId: () => "transfer-id",
       localPath: (p: string) => p,
       localBasename: (p: string) => p.split("/").at(-1)!,
-      source: vi.fn(async () => ({
-        size: 1,
-        path: "/tmp/a",
-        fingerprint: "a".repeat(64),
-      })),
+      source: vi.fn(
+        async (): Promise<{
+          size: number;
+          path: string;
+          fingerprint: string;
+          lastModifiedMs?: number;
+          sourceCreatedAtMs?: number;
+        }> => ({
+          size: 1,
+          path: "/tmp/a",
+          fingerprint: "a".repeat(64),
+        }),
+      ),
       destination: vi.fn(async () => ({
         partial: "/tmp/partial",
         size: () => 0,

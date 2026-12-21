@@ -32,8 +32,9 @@ func ntfsTicksToUnix(ticks uint64) time.Time {
 // ExtractZipTimestamps recovers modification and optional source creation
 // timestamps from ZIP extra fields emitted by Cloudreve and standard Windows /
 // Info-ZIP tools. NTFS 0x000a (100ns precision, full range including pre-1970
-// and epoch 0) takes precedence over Info-ZIP 0x5455 (1s UTC). Absent or zero
-// fields return nil so unavailable timestamps are never fabricated.
+// and epoch 0) takes precedence over Info-ZIP 0x5455 (signed int32 Unix
+// seconds, UTC). Absent or zero fields return nil so unavailable timestamps
+// are never fabricated.
 func ExtractZipTimestamps(extra []byte) (modified *time.Time, sourceCreated *time.Time) {
 	var ext54Mod, ext54Cr *time.Time
 	var ntfsMod, ntfsCr *time.Time
@@ -83,7 +84,9 @@ func ExtractZipTimestamps(extra []byte) (modified *time.Time, sourceCreated *tim
 			flags := data[0]
 			pos := 1
 			if flags&0x01 != 0 && pos+4 <= len(data) {
-				t := time.Unix(int64(binary.LittleEndian.Uint32(data[pos:pos+4])), 0).UTC()
+				// Info-ZIP 0x5455 stores signed 32-bit Unix seconds.
+				sec := int64(int32(binary.LittleEndian.Uint32(data[pos : pos+4])))
+				t := time.Unix(sec, 0).UTC()
 				ext54Mod = &t
 				pos += 4
 			}
@@ -91,7 +94,8 @@ func ExtractZipTimestamps(extra []byte) (modified *time.Time, sourceCreated *tim
 				pos += 4 // skip atime
 			}
 			if flags&0x04 != 0 && pos+4 <= len(data) {
-				t := time.Unix(int64(binary.LittleEndian.Uint32(data[pos:pos+4])), 0).UTC()
+				sec := int64(int32(binary.LittleEndian.Uint32(data[pos : pos+4])))
+				t := time.Unix(sec, 0).UTC()
 				ext54Cr = &t
 			}
 		}
@@ -113,12 +117,14 @@ func ExtractZipTimestamps(extra []byte) (modified *time.Time, sourceCreated *tim
 // ApplyZipTimestamps encodes modification time (and optional source creation
 // time) identically for CreateHeader and CreateRaw archive paths with maximum
 // precision supported by the ZIP format:
-//   - Legacy MS-DOS ModifiedDate/ModifiedTime in UTC (2s fallback).
-//   - Info-ZIP 0x5455 Extended Timestamp in UTC (1s precision, emitted when in
-//     uint32 Unix range [0, 2^32-1], carrying optional crtime flag 0x04).
+//   - Legacy MS-DOS ModifiedDate/ModifiedTime in UTC (2s fallback, clamped to
+//     1980-01-01 when pre-1980 to prevent year-2098 wraparound).
+//   - Info-ZIP 0x5455 Extended Timestamp in UTC (signed int32 Unix seconds,
+//     1s precision, emitted when within [MinInt32, MaxInt32], carrying optional
+//     crtime flag 0x04 when also within [MinInt32, MaxInt32]).
 //   - NTFS 0x000a Extra Field (100ns precision from 1601, including epoch 0,
-//     pre-1970, odd seconds, and optional ctime; atime is left 0 rather than
-//     fabricated).
+//     pre-1970, post-2038, odd seconds, and optional ctime; atime is left 0
+//     rather than fabricated).
 //
 // h.Modified is cleared after populating DOS fields so zip.Writer.CreateHeader
 // does not append a duplicate trailing 0x5455 field after 0x000a (which would
@@ -139,24 +145,27 @@ func ApplyZipTimestamps(h *zip.FileHeader, modified time.Time, sourceCreated *ti
 		h.SetModTime(dosTime)
 		h.Modified = time.Time{}
 
-		// Emit 0x5455 first (for POSIX/Info-ZIP readers) when representable.
+		// Emit 0x5455 first (for POSIX/Info-ZIP readers) when representable
+		// as signed 32-bit Unix seconds [MinInt32, MaxInt32].
 		modUnix := modUTC.Unix()
-		if modUnix >= 0 && modUnix <= math.MaxUint32 {
-			hasCr := sourceCreated != nil && sourceCreated.Unix() >= 0 && sourceCreated.Unix() <= math.MaxUint32
+		if modUnix >= math.MinInt32 && modUnix <= math.MaxInt32 {
+			hasCr := sourceCreated != nil &&
+				sourceCreated.UTC().Unix() >= math.MinInt32 &&
+				sourceCreated.UTC().Unix() <= math.MaxInt32
 			if hasCr {
 				var buf [13]byte
 				binary.LittleEndian.PutUint16(buf[0:2], zipExtTimeExtraID)
 				binary.LittleEndian.PutUint16(buf[2:4], 9)
 				buf[4] = 0x01 | 0x04 // ModTime + CrTime
-				binary.LittleEndian.PutUint32(buf[5:9], uint32(modUnix))
-				binary.LittleEndian.PutUint32(buf[9:13], uint32(sourceCreated.UTC().Unix()))
+				binary.LittleEndian.PutUint32(buf[5:9], uint32(int32(modUnix)))
+				binary.LittleEndian.PutUint32(buf[9:13], uint32(int32(sourceCreated.UTC().Unix())))
 				h.Extra = append(h.Extra, buf[:]...)
 			} else {
 				var buf [9]byte
 				binary.LittleEndian.PutUint16(buf[0:2], zipExtTimeExtraID)
 				binary.LittleEndian.PutUint16(buf[2:4], 5)
 				buf[4] = 0x01 // ModTime only
-				binary.LittleEndian.PutUint32(buf[5:9], uint32(modUnix))
+				binary.LittleEndian.PutUint32(buf[5:9], uint32(int32(modUnix)))
 				h.Extra = append(h.Extra, buf[:]...)
 			}
 		}

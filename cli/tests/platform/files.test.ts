@@ -468,7 +468,8 @@ it("preserves source mtime (including epoch 0 and pre-1970) and restores destina
     ] as const) {
       const srcPath = join(dir, name);
       await writeFile(srcPath, "ts-payload");
-      await utimes(srcPath, targetSec, targetSec);
+      const targetDate = new Date(Math.floor(targetSec * 1000));
+      await utimes(srcPath, targetDate, targetDate);
 
       const s = await source(srcPath);
       expect(s.lastModifiedMs).toBe(Math.floor(targetSec * 1000));

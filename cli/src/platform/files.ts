@@ -231,9 +231,15 @@ export async function destination(
         await unlink(temporary);
       }
 
-      if (timestamps?.mtimeMs !== undefined && Number.isFinite(timestamps.mtimeMs)) {
+      if (
+        timestamps?.mtimeMs !== undefined &&
+        Number.isFinite(timestamps.mtimeMs) &&
+        Math.abs(timestamps.mtimeMs) <= 8.64e15
+      ) {
         const current = await stat(absolute);
-        await utimes(absolute, current.atimeMs / 1000, timestamps.mtimeMs / 1000);
+        // Pass Date instances because Node/libuv treats negative numeric
+        // seconds in utimes() as current time rather than pre-1970 dates.
+        await utimes(absolute, new Date(current.atimeMs), new Date(timestamps.mtimeMs));
       }
     },
   };

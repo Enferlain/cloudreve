@@ -67,6 +67,7 @@ func TestSlaveCreateArchiveTaskPreservesLogicalModified(t *testing.T) {
 			{Entity: shared, Path: "/orig.bin", Modified: entityTime},
 			{Entity: shared, Path: "/copy.bin", Modified: tsCopy},
 			{Entity: shared, Path: "/legacy.bin"}, // zero Modified falls back to entity.UpdatedAt()
+			{Entity: shared, Path: "/unknown.bin", ModifiedUnknown: true},
 		},
 		Policies: map[int]*ent.StoragePolicy{
 			policy.ID: policy,
@@ -104,7 +105,7 @@ func TestSlaveCreateArchiveTaskPreservesLogicalModified(t *testing.T) {
 	require.NoError(t, err)
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	require.NoError(t, err)
-	require.Len(t, zr.File, 3)
+	require.Len(t, zr.File, 4)
 
 	want := map[string]time.Time{
 		"/orig.bin":   entityTime,
@@ -118,6 +119,14 @@ func TestSlaveCreateArchiveTaskPreservesLogicalModified(t *testing.T) {
 		require.NoError(t, rc.Close())
 		require.NoError(t, err)
 		require.Equal(t, payload, got)
+		if zf.Name == "/unknown.bin" {
+			require.Zero(t, zf.ModifiedDate, "/unknown.bin must leave DOS date zero")
+			require.Zero(t, zf.ModifiedTime, "/unknown.bin must leave DOS time zero")
+			m, c := fs.ExtractZipTimestamps(zf.Extra)
+			require.Nil(t, m, "/unknown.bin must not emit extended mtime")
+			require.Nil(t, c)
+			continue
+		}
 		require.True(t, zf.Modified.UTC().Equal(want[zf.Name]), "entry %q modified = %v, want %v", zf.Name, zf.Modified.UTC(), want[zf.Name])
 	}
 }
@@ -138,6 +147,8 @@ func TestExtractUploadPropsRecoversSourceCreatedAnd100nsModified(t *testing.T) {
 		{name: "with-birth.txt", mod: srcMod, cr: &srcCr},
 		{name: "epoch0.txt", mod: epoch0, cr: nil},
 		{name: "pre1970.txt", mod: pre1970, cr: nil},
+		{name: "unknown-mtime.txt", mod: time.Time{}, cr: nil},
+		{name: "unknown-mtime-with-birth.txt", mod: time.Time{}, cr: &srcCr},
 	}
 	for _, e := range entries {
 		h := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
@@ -157,7 +168,7 @@ func TestExtractUploadPropsRecoversSourceCreatedAnd100nsModified(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	require.Len(t, got, 3)
+	require.Len(t, got, 5)
 
 	require.NotNil(t, got["with-birth.txt"].LastModified)
 	require.True(t, got["with-birth.txt"].LastModified.Equal(srcMod))
@@ -174,4 +185,14 @@ func TestExtractUploadPropsRecoversSourceCreatedAnd100nsModified(t *testing.T) {
 	require.True(t, got["pre1970.txt"].LastModified.Equal(pre1970))
 	require.True(t, got["pre1970.txt"].LastModifiedIsSource)
 	require.Nil(t, got["pre1970.txt"].SourceCreatedAt)
+
+	// Default DOS zero sentinel (1979-11-30) MUST NOT be mistaken for a source timestamp.
+	require.Nil(t, got["unknown-mtime.txt"].LastModified)
+	require.False(t, got["unknown-mtime.txt"].LastModifiedIsSource)
+	require.Nil(t, got["unknown-mtime.txt"].SourceCreatedAt)
+
+	require.Nil(t, got["unknown-mtime-with-birth.txt"].LastModified)
+	require.False(t, got["unknown-mtime-with-birth.txt"].LastModifiedIsSource)
+	require.NotNil(t, got["unknown-mtime-with-birth.txt"].SourceCreatedAt)
+	require.True(t, got["unknown-mtime-with-birth.txt"].SourceCreatedAt.Equal(srcCr))
 }

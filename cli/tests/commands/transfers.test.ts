@@ -437,7 +437,7 @@ it("keeps explicit interruption paused, validates failure state and never persis
 
 it("forwards source timestamps on upload and restores mtime on download unless unknown", async () => {
   const up = context();
-  up.raw.bytes.source.mockResolvedValueOnce({
+  up.raw.bytes.source.mockResolvedValue({
     size: 10,
     path: "/tmp/old.txt",
     fingerprint: "b".repeat(64),
@@ -456,7 +456,7 @@ it("forwards source timestamps on upload and restores mtime on download unless u
 
   // Epoch 0 must be forwarded (never dropped as falsy).
   const epoch = context();
-  epoch.raw.bytes.source.mockResolvedValueOnce({
+  epoch.raw.bytes.source.mockResolvedValue({
     size: 1,
     path: "/tmp/epoch.txt",
     fingerprint: "c".repeat(64),

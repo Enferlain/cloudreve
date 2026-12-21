@@ -64,8 +64,18 @@ func TestApplyZipTimestampsParityAndPrecision(t *testing.T) {
 			want0x54: true,
 		},
 		{
-			name:     "pre-1970 negative unix time",
+			name:     "pre-1970 negative signed int32 unix time",
 			modified: time.Date(1969, 12, 31, 23, 59, 59, 500000000, time.UTC),
+			want0x54: true,
+		},
+		{
+			name:     "post-2038 exceeds signed int32 omitted from 0x5455",
+			modified: time.Date(2038, 1, 19, 3, 14, 8, 100, time.UTC),
+			want0x54: false,
+		},
+		{
+			name:     "pre-1901 exceeds signed int32 omitted from 0x5455",
+			modified: time.Date(1901, 12, 13, 20, 45, 51, 0, time.UTC),
 			want0x54: false,
 		},
 	}
@@ -129,10 +139,10 @@ func TestApplyZipTimestampsParityAndPrecision(t *testing.T) {
 				require.Equal(t, tc.want0x54, has54, "%s 0x5455 presence", label)
 				if has54 {
 					flags := ext54[0]
-					require.Equal(t, uint32(tc.modified.UTC().Unix()), binary.LittleEndian.Uint32(ext54[1:5]), "%s 0x5455 mtime", label)
+					require.Equal(t, tc.modified.UTC().Unix(), int64(int32(binary.LittleEndian.Uint32(ext54[1:5]))), "%s 0x5455 signed mtime", label)
 					if tc.wantCr {
 						require.Equal(t, byte(0x05), flags, "%s 0x5455 flags", label)
-						require.Equal(t, uint32(tc.created.UTC().Unix()), binary.LittleEndian.Uint32(ext54[5:9]), "%s 0x5455 crtime", label)
+						require.Equal(t, tc.created.UTC().Unix(), int64(int32(binary.LittleEndian.Uint32(ext54[5:9]))), "%s 0x5455 signed crtime", label)
 					} else {
 						require.Equal(t, byte(0x01), flags, "%s 0x5455 flags", label)
 					}
@@ -165,23 +175,46 @@ func TestApplyZipTimestampsParityAndPrecision(t *testing.T) {
 }
 
 func TestExtractZipTimestampsInfoZipOnlyAndExternalUnzip(t *testing.T) {
-	// Info-ZIP 0x5455-only extra field with mtime + atime + crtime (flags=0x07).
-	modSec := uint32(1700000005)
-	atSec := uint32(1700000100)
-	crSec := uint32(1600000003)
+	// Info-ZIP 0x5455-only extra field with mtime + atime + crtime (flags=0x07),
+	// including a negative signed int32 pre-1970 mtime (-3600 = 1969-12-31 23:00:00Z).
+	modSec := int32(-3600)
+	atSec := int32(1700000100)
+	crSec := int32(-86400)
 	var extra [17]byte
 	binary.LittleEndian.PutUint16(extra[0:2], zipExtTimeExtraID)
 	binary.LittleEndian.PutUint16(extra[2:4], 13)
 	extra[4] = 0x07
-	binary.LittleEndian.PutUint32(extra[5:9], modSec)
-	binary.LittleEndian.PutUint32(extra[9:13], atSec)
-	binary.LittleEndian.PutUint32(extra[13:17], crSec)
+	binary.LittleEndian.PutUint32(extra[5:9], uint32(modSec))
+	binary.LittleEndian.PutUint32(extra[9:13], uint32(atSec))
+	binary.LittleEndian.PutUint32(extra[13:17], uint32(crSec))
 
 	gotMod, gotCr := ExtractZipTimestamps(extra[:])
 	require.NotNil(t, gotMod)
 	require.NotNil(t, gotCr)
 	require.Equal(t, int64(modSec), gotMod.Unix())
 	require.Equal(t, int64(crSec), gotCr.Unix())
+
+	// Interoperability: externally generated Info-ZIP `zip` archive.
+	if zipBin, err := exec.LookPath("zip"); err == nil {
+		extDir := t.TempDir()
+		srcFile := filepath.Join(extDir, "external.txt")
+		extTime := time.Date(2022, 11, 9, 13, 15, 17, 0, time.UTC)
+		require.NoError(t, os.WriteFile(srcFile, []byte("from-infozip"), 0o644))
+		require.NoError(t, os.Chtimes(srcFile, extTime, extTime))
+		extZip := filepath.Join(extDir, "external.zip")
+		cmd := exec.Command(zipBin, "-j", "-q", extZip, srcFile)
+		cmd.Env = append(os.Environ(), "TZ=America/New_York")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "external zip failed: %s", string(out))
+
+		zr, err := zip.OpenReader(extZip)
+		require.NoError(t, err)
+		defer zr.Close()
+		require.Len(t, zr.File, 1)
+		em, _ := ExtractZipTimestamps(zr.File[0].Extra)
+		require.NotNil(t, em, "external Info-ZIP archive should carry 0x5455")
+		require.Equal(t, extTime.Unix(), em.Unix())
+	}
 
 	// Empty extra returns nil, nil.
 	emptyMod, emptyCr := ExtractZipTimestamps(nil)
