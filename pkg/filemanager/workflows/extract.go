@@ -468,9 +468,13 @@ func (m *ExtractArchiveTask) masterExtractArchive(ctx context.Context, dep depen
 				Uri:  savePath,
 				Size: f.Size(),
 				LastModified: func() *time.Time {
-					t := f.FileInfo.ModTime().Local()
+					if f.FileInfo.ModTime().IsZero() {
+						return nil
+					}
+					t := f.FileInfo.ModTime().UTC()
 					return &t
 				}(),
+				LastModifiedIsSource: !f.FileInfo.ModTime().IsZero(),
 			},
 			ProgressFunc: func(current, diff int64, total int64) {
 				atomic.AddInt64(&m.progress[ProgressTypeExtractSize].Current, diff)
@@ -924,9 +928,13 @@ func (m *SlaveExtractArchiveTask) Do(ctx context.Context) (task.Status, error) {
 				Uri:  savePath,
 				Size: f.Size(),
 				LastModified: func() *time.Time {
-					t := f.FileInfo.ModTime().Local()
+					if f.FileInfo.ModTime().IsZero() {
+						return nil
+					}
+					t := f.FileInfo.ModTime().UTC()
 					return &t
 				}(),
+				LastModifiedIsSource: !f.FileInfo.ModTime().IsZero(),
 			},
 			ProgressFunc: func(current, diff int64, total int64) {
 				atomic.AddInt64(&m.progress[ProgressTypeExtractSize].Current, diff)

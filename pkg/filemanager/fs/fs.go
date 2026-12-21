@@ -303,6 +303,12 @@ type (
 		PreferredStoragePolicy int
 		SavePath               string
 		LastModified           *time.Time
+		// SourceCreatedAt records the original source creation/birth time
+		// (btime/crtime) when supplied by a client that supports reading it.
+		SourceCreatedAt        *time.Time
+		// LastModifiedIsSource indicates LastModified came explicitly from a
+		// source timestamp (including Unix epoch 0 and negative pre-1970 values).
+		LastModifiedIsSource   bool
 		MimeType               string
 		Metadata               map[string]string
 		PreviousVersion        string
@@ -384,6 +390,13 @@ type (
 
 	CreateArchiveDryRunFunc         func(name string, e Entity)
 	CreateArchiveDryRunWithFileFunc func(name string, f File, e Entity)
+
+	// FileTimestampInfo is optionally implemented by fs.File values that track
+	// original source creation time and modification timestamp provenance.
+	FileTimestampInfo interface {
+		SourceCreatedAt() *time.Time
+		LastModifiedIsSource() bool
+	}
 
 	StatelessPrepareUploadService struct {
 		UploadRequest *UploadRequest `json:"upload_request" binding:"required"`

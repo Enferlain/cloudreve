@@ -67,7 +67,7 @@ func TestEmojiMetadataValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, patches, 1)
-			require.True(t, patches[0].UpdateModifiedAt)
+			require.False(t, patches[0].UpdateModifiedAt)
 		})
 	}
 }
@@ -80,7 +80,7 @@ func TestEmojiMetadataRemoveDoesNotLoadPresets(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, patches, 1)
 	require.True(t, patches[0].Remove)
-	require.True(t, patches[0].UpdateModifiedAt)
+	require.False(t, patches[0].UpdateModifiedAt)
 }
 
 func TestEmojiMetadataConcurrentValidation(t *testing.T) {

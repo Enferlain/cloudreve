@@ -141,6 +141,25 @@ func (f *File) CreatedAt() time.Time {
 	return f.Model.CreatedAt
 }
 
+// SourceCreatedAt returns the original source creation/birth timestamp
+// (btime/crtime) if supplied by a client, distinct from CreatedAt().
+func (f *File) SourceCreatedAt() *time.Time {
+	if f.Model == nil || f.Model.Props == nil || f.Model.Props.SourceCreatedAt == nil {
+		return nil
+	}
+	t := f.Model.Props.SourceCreatedAt.UTC()
+	return &t
+}
+
+// LastModifiedIsSource reports whether UpdatedAt() reflects an explicit source
+// modification timestamp (including Unix epoch 0 and pre-1970 values).
+func (f *File) LastModifiedIsSource() bool {
+	if f.Model == nil || f.Model.Props == nil {
+		return false
+	}
+	return f.Model.Props.LastModifiedIsSource
+}
+
 func (f *File) ExtendedInfo() *fs.FileExtendedInfo {
 	return f.FileExtendedInfo
 }

@@ -762,14 +762,16 @@ func (f *DBFS) createFile(ctx context.Context, parent *File, name string, fileTy
 
 	if o.UploadRequest != nil {
 		createFileArgs.EntityParameters = &inventory.EntityParameters{
-			EntityType:      types.EntityTypeVersion,
-			Source:          o.UploadRequest.Props.SavePath,
-			Size:            o.UploadRequest.Props.Size,
-			ModifiedAt:      o.UploadRequest.Props.LastModified,
-			UploadSessionID: uuid.FromStringOrNil(o.UploadRequest.Props.UploadSessionID),
-			Importing:       o.UploadRequest.ImportFrom != nil,
-			EncryptMetadata: o.encryptMetadata,
-			Hash:            o.UploadRequest.Props.Hash,
+			EntityType:           types.EntityTypeVersion,
+			Source:               o.UploadRequest.Props.SavePath,
+			Size:                 o.UploadRequest.Props.Size,
+			ModifiedAt:           o.UploadRequest.Props.LastModified,
+			SourceCreatedAt:      o.UploadRequest.Props.SourceCreatedAt,
+			LastModifiedIsSource: o.UploadRequest.Props.LastModifiedIsSource,
+			UploadSessionID:      uuid.FromStringOrNil(o.UploadRequest.Props.UploadSessionID),
+			Importing:            o.UploadRequest.ImportFrom != nil,
+			EncryptMetadata:      o.encryptMetadata,
+			Hash:                 o.UploadRequest.Props.Hash,
 		}
 	}
 	if o.existingEntity != nil {

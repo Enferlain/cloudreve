@@ -306,6 +306,22 @@ type (
 
 	FileProps struct {
 		View *ExplorerView `json:"view,omitempty"`
+		// SourceCreatedAt records the original source creation/birth timestamp
+		// (btime/crtime) supplied by a client that can read it, distinct from
+		// the immutable server record timestamp files.created_at.
+		SourceCreatedAt *time.Time `json:"source_created_at,omitempty"`
+		// LastModifiedIsSource is true when files.updated_at was initialized
+		// from an explicit client source modification timestamp (including Unix
+		// epoch 0 and pre-1970 values). When false/absent, files.updated_at was
+		// server-generated or predates provenance tracking.
+		LastModifiedIsSource bool `json:"last_modified_is_source,omitempty"`
+		// VersionModifiedAt maps entity ID (decimal string for JSON) to the
+		// logical file's modification timestamp recorded for that version on
+		// THIS file — never derived from a sibling file sharing the entity.
+		VersionModifiedAt map[string]time.Time `json:"version_modified_at,omitempty"`
+		// VersionModifiedIsSource tracks whether each VersionModifiedAt entry
+		// came from an explicit client source modification timestamp.
+		VersionModifiedIsSource map[string]bool `json:"version_modified_is_source,omitempty"`
 	}
 
 	ExplorerView struct {

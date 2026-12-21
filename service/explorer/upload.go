@@ -25,7 +25,13 @@ type (
 	CreateUploadSessionService      struct {
 		Uri                 string            `json:"uri" binding:"required"`
 		Size                int64             `json:"size" binding:"min=0"`
-		LastModified        int64             `json:"last_modified"`
+		// LastModified is the client's source modification timestamp in Unix
+		// milliseconds. Pointer distinguishes omitted/null from epoch (0) and
+		// negative pre-1970 values.
+		LastModified        *int64            `json:"last_modified"`
+		// SourceCreatedAt is the optional original source creation/birth
+		// timestamp in Unix milliseconds, distinct from server created_at.
+		SourceCreatedAt     *int64            `json:"source_created_at"`
 		MimeType            string            `json:"mime_type"`
 		PolicyID            string            `json:"policy_id"`
 		Metadata            map[string]string `json:"metadata" binding:"max=256"`
@@ -85,9 +91,14 @@ func (service *CreateUploadSessionService) Create(c context.Context) (*UploadSes
 		},
 	}
 
-	if service.LastModified > 0 {
-		lastModified := time.UnixMilli(service.LastModified)
+	if service.LastModified != nil {
+		lastModified := time.UnixMilli(*service.LastModified).UTC()
 		uploadRequest.Props.LastModified = &lastModified
+		uploadRequest.Props.LastModifiedIsSource = true
+	}
+	if service.SourceCreatedAt != nil {
+		sourceCreatedAt := time.UnixMilli(*service.SourceCreatedAt).UTC()
+		uploadRequest.Props.SourceCreatedAt = &sourceCreatedAt
 	}
 
 	credential, err := m.CreateUploadSession(c, uploadRequest)

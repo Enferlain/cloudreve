@@ -310,11 +310,13 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		f.record(ctx, types.EventEntityUploaded, activity.File(fileId), activity.Extra(map[string]any{"uri": req.Props.Uri.String(), "size": req.Props.Size, "rapid": true}))
 		return &fs.UploadSession{
 			Props: &fs.UploadProps{
-				Uri:           req.Props.Uri,
-				Size:          req.Props.Size,
-				LastModified:  req.Props.LastModified,
-				Metadata:      req.Props.Metadata,
-				RapidUploaded: true,
+				Uri:                  req.Props.Uri,
+				Size:                 req.Props.Size,
+				LastModified:         req.Props.LastModified,
+				SourceCreatedAt:      req.Props.SourceCreatedAt,
+				LastModifiedIsSource: req.Props.LastModifiedIsSource,
+				Metadata:             req.Props.Metadata,
+				RapidUploaded:        true,
 			},
 			FileID:         fileId,
 			NewFileCreated: true,
@@ -343,15 +345,17 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 
 	session := &fs.UploadSession{
 		Props: &fs.UploadProps{
-			Uri:                 req.Props.Uri,
-			Size:                req.Props.Size,
-			SavePath:            req.Props.SavePath,
-			LastModified:        req.Props.LastModified,
-			UploadSessionID:     req.Props.UploadSessionID,
-			ExpireAt:            req.Props.ExpireAt,
-			EntityType:          req.Props.EntityType,
-			Metadata:            req.Props.Metadata,
-			ClientSideEncrypted: req.Props.ClientSideEncrypted,
+			Uri:                  req.Props.Uri,
+			Size:                 req.Props.Size,
+			SavePath:             req.Props.SavePath,
+			LastModified:         req.Props.LastModified,
+			SourceCreatedAt:      req.Props.SourceCreatedAt,
+			LastModifiedIsSource: req.Props.LastModifiedIsSource,
+			UploadSessionID:      req.Props.UploadSessionID,
+			ExpireAt:             req.Props.ExpireAt,
+			EntityType:           req.Props.EntityType,
+			Metadata:             req.Props.Metadata,
+			ClientSideEncrypted:  req.Props.ClientSideEncrypted,
 		},
 		FileID:         fileId,
 		NewFileCreated: !fileExisted,
@@ -418,7 +422,10 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to start transaction", err)
 	}
 
-	err = fc.UpgradePlaceholder(ctx, filePrivate.Model, session.Props.LastModified, session.EntityID, entityType)
+	err = fc.UpgradePlaceholder(ctx, filePrivate.Model, session.Props.LastModified, session.EntityID, entityType, inventory.UpgradeTimestampOptions{
+		SourceCreatedAt:      session.Props.SourceCreatedAt,
+		LastModifiedIsSource: session.Props.LastModifiedIsSource,
+	})
 	if err != nil {
 		_ = inventory.Rollback(tx)
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to update placeholder file", err)

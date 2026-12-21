@@ -267,9 +267,11 @@ type FileResponse struct {
 	Type          int                 `json:"type"`
 	ID            string              `json:"id"`
 	Name          string              `json:"name"`
-	CreatedAt     time.Time           `json:"created_at"`
-	UpdatedAt     time.Time           `json:"updated_at"`
-	Size          int64               `json:"size"`
+	CreatedAt            time.Time           `json:"created_at"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	SourceCreatedAt      *time.Time          `json:"source_created_at,omitempty"`
+	LastModifiedIsSource bool                `json:"last_modified_is_source,omitempty"`
+	Size                 int64               `json:"size"`
 	Metadata      map[string]string   `json:"metadata"`
 	Path          string              `json:"path,omitempty"`
 	Shared        bool                `json:"shared,omitempty"`
@@ -475,6 +477,10 @@ func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashi
 		FolderSummary: f.FolderSummary(),
 		ExtendedInfo:  BuildExtendedInfo(ctx, u, f, hasher),
 		PrimaryEntity: hashid.EncodeEntityID(hasher, f.PrimaryEntityID()),
+	}
+	if tsInfo, ok := f.(fs.FileTimestampInfo); ok {
+		res.SourceCreatedAt = tsInfo.SourceCreatedAt()
+		res.LastModifiedIsSource = tsInfo.LastModifiedIsSource()
 	}
 	return res
 }
