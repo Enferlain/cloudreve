@@ -294,9 +294,10 @@ type (
 		// trigger CompleteUpload only after the whole file is covered.
 		RangesReceived [][2]int64
 		// Finalizing is true while a worker is actively running CompleteUpload
-		// for this session. Cleared on error so subsequent retries re-attempt
-		// completion instead of returning a false 200 OK.
-		Finalizing bool
+		// for this session. FinalizingAt records when the claim was acquired so
+		// a crashed or restarted process cannot permanently strand the upload.
+		Finalizing   bool
+		FinalizingAt time.Time
 		// Completed is true once CompleteUpload has committed to the database.
 		Completed bool
 	}

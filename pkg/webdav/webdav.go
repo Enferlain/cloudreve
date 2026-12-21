@@ -525,19 +525,24 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 	if !allReceived {
 		// If the session record vanished mid-upload, coverage can never
 		// complete — fail so the client retries rather than leaving a stuck
-		// placeholder.
-		if _, ok := kv.Get(manager.UploadSessionCachePrefix + session.Props.UploadSessionID); !ok {
+		// placeholder. Also never report completion success while another
+		// worker still holds an active Finalizing claim.
+		raw, ok := kv.Get(manager.UploadSessionCachePrefix + session.Props.UploadSessionID)
+		if !ok {
 			_ = kv.Delete("", mapKey)
 			return http.StatusConflict, errors.New("upload session expired")
+		}
+		if fresh, ok := raw.(fs.UploadSession); ok && fresh.Finalizing && !fresh.Completed {
+			return http.StatusConflict, errors.New("upload finalization already in progress")
 		}
 		return http.StatusCreated, nil
 	}
 
-	_ = kv.Delete("", mapKey)
 	res, err := m.CompleteUpload(ctx, session)
 	if err != nil {
 		return purposeStatusCodeFromError(err), err
 	}
+	_ = kv.Delete("", mapKey)
 
 	etag, err := findETag(ctx, fm, res)
 	if err != nil {

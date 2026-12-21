@@ -387,6 +387,22 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 
 	filePrivate := file.(*File)
 
+	// Update placeholder entity to actual desired entity
+	entityType := types.EntityTypeVersion
+	if session.Props.EntityType != nil {
+		entityType = *session.Props.EntityType
+	}
+
+	// Idempotent completion after a committed write whose HTTP response was lost
+	// (or whose lock was already released before a crash): return the committed
+	// file directly instead of failing ConfirmLock with ErrLockExpired.
+	for _, e := range filePrivate.Entities() {
+		if e.ID() == session.EntityID && e.UploadSessionID() == nil &&
+			(entityType != types.EntityTypeVersion || filePrivate.PrimaryEntityID() == e.ID()) {
+			return file, nil
+		}
+	}
+
 	// Confirm locks on placeholder file
 	if session.LockToken != "" {
 		release, ls, err := f.ConfirmLock(ctx, file, file.Uri(false), session.LockToken)
@@ -396,12 +412,6 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 
 		release()
 		ctx = fs.LockSessionToContext(ctx, ls)
-	}
-
-	// Update placeholder entity to actual desired entity
-	entityType := types.EntityTypeVersion
-	if session.Props.EntityType != nil {
-		entityType = *session.Props.EntityType
 	}
 
 	// Check version retention policy

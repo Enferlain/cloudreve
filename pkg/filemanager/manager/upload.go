@@ -69,6 +69,21 @@ type (
 // in-flight upload sessions on this process.
 var uploadSessionLocks sync.Map // map[string]*sync.Mutex
 
+// uploadFinalizationLease bounds how long a single worker may hold the
+// Finalizing claim before another retry may safely reclaim CompleteUpload
+// (for example after a crash or server restart that persisted Finalizing=true).
+var uploadFinalizationLease = 2 * time.Minute
+
+func canClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
+	if !s.Finalizing {
+		return true
+	}
+	if s.FinalizingAt.IsZero() {
+		return true
+	}
+	return now.Sub(s.FinalizingAt) >= uploadFinalizationLease
+}
+
 func lockUploadSession(sessionID string) *sync.Mutex {
 	mu, _ := uploadSessionLocks.LoadOrStore(sessionID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
@@ -358,9 +373,11 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 	// Idempotent add: recording the same chunk index twice is a no-op.
 	fresh.ChunksReceived[chunkIndex] = struct{}{}
 	allReceived := len(fresh.ChunksReceived) >= total
-	claimFinalization := allReceived && !fresh.Finalizing
+	now := time.Now()
+	claimFinalization := allReceived && canClaimUploadFinalization(&fresh, now)
 	if claimFinalization {
 		fresh.Finalizing = true
+		fresh.FinalizingAt = now
 	}
 
 	// Persist the updated tracker unconditionally so retries, subsequent
@@ -371,11 +388,11 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 	}
 
 	// Trigger CompleteUpload when all chunks are received and no other worker
-	// is currently finalizing (a previous failed CompleteUpload clears Finalizing
-	// so the next retry re-attempts finalization cleanly).
+	// holds an unexpired finalization lease.
 	if claimFinalization {
 		session.ChunksReceived = fresh.ChunksReceived
 		session.Finalizing = true
+		session.FinalizingAt = now
 		return true, nil
 	}
 	return false, nil
@@ -443,9 +460,11 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 	}
 	fresh.RangesReceived = mergeByteRanges(fresh.RangesReceived, offset, offset+length)
 	allReceived := rangesCoverFull(fresh.RangesReceived, fresh.Props.Size)
-	claimFinalization := allReceived && !fresh.Finalizing
+	now := time.Now()
+	claimFinalization := allReceived && canClaimUploadFinalization(&fresh, now)
 	if claimFinalization {
 		fresh.Finalizing = true
+		fresh.FinalizingAt = now
 	}
 
 	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
@@ -456,6 +475,7 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 	if claimFinalization {
 		session.RangesReceived = fresh.RangesReceived
 		session.Finalizing = true
+		session.FinalizingAt = now
 		return true, nil
 	}
 	return false, nil
@@ -485,6 +505,7 @@ func (m *manager) releaseUploadFinalization(session *fs.UploadSession) {
 		return
 	}
 	fresh.Finalizing = false
+	fresh.FinalizingAt = time.Time{}
 	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
 	_ = m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl)
 }

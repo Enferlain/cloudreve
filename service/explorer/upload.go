@@ -237,9 +237,15 @@ func processChunkUpload(c *gin.Context, m manager.FileManager, session *fs.Uploa
 		// A missing session record (expired TTL, eviction, or a racing
 		// cancel) means completion can never trigger — fail loudly so the
 		// client retries instead of leaving a permanently stuck placeholder.
+		// Likewise, never report success while another worker still holds an
+		// active Finalizing claim for this upload.
 		dep := dependency.FromContext(c)
-		if _, ok := dep.KV().Get(manager.UploadSessionCachePrefix + session.Props.UploadSessionID); !ok {
+		raw, ok := dep.KV().Get(manager.UploadSessionCachePrefix + session.Props.UploadSessionID)
+		if !ok {
 			return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
+		}
+		if fresh, ok := raw.(fs.UploadSession); ok && fresh.Finalizing && !fresh.Completed {
+			return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
 		}
 	}
 	if allReceived {
