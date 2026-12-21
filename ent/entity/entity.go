@@ -113,8 +113,6 @@ var (
 	DefaultCreatedAt func() time.Time
 	// DefaultUpdatedAt holds the default value on creation for the "updated_at" field.
 	DefaultUpdatedAt func() time.Time
-	// UpdateDefaultUpdatedAt holds the default value on update for the "updated_at" field.
-	UpdateDefaultUpdatedAt func() time.Time
 	// DefaultReferenceCount holds the default value on creation for the "reference_count" field.
 	DefaultReferenceCount int
 	// HashValidator is a validator for the "hash" field. It is called by the builders before save.

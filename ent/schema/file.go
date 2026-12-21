@@ -1,16 +1,13 @@
 package schema
 
 import (
-	"context"
-	"time"
-
 	"entgo.io/ent"
 	"entgo.io/ent/dialect"
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
-	"github.com/cloudreve/Cloudreve/v4/ent/hook"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"time"
 )
 
 // File holds the schema definition for the File entity.
@@ -87,19 +84,6 @@ func (File) Indexes() []ent.Index {
 	}
 }
 
-func (f File) Hooks() []ent.Hook {
-	return []ent.Hook{
-		hook.On(func(next ent.Mutator) ent.Mutator {
-			return ent.MutateFunc(func(ctx context.Context, m ent.Mutation) (ent.Value, error) {
-				if s, ok := m.(interface{ SetUpdatedAt(time.Time) }); ok {
-					_, set := m.Field("updated_at")
-					if !set {
-						s.SetUpdatedAt(time.Now())
-					}
-				}
-				v, err := next.Mutate(ctx, m)
-				return v, err
-			})
-		}, ent.OpUpdate|ent.OpUpdateOne),
-	}
-}
+// File does not register an automatic updated_at hook: files.updated_at
+// represents the logical file's modification timestamp and must only change
+// on content modification, version restoration, or explicit user request.

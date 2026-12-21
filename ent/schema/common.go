@@ -20,6 +20,57 @@ type CommonMixin struct {
 	mixin.Schema
 }
 
+// EntityCommonMixin implements the soft delete pattern for physical Entity rows
+// without UpdateDefault(time.Now) on updated_at, so bookkeeping updates (refcount,
+// M2M links, relocation, recycle options, key rotation) never overwrite entity
+// timestamps.
+type EntityCommonMixin struct {
+	mixin.Schema
+}
+
+// Fields of the EntityCommonMixin.
+func (EntityCommonMixin) Fields() []ent.Field {
+	return []ent.Field{
+		field.Time("created_at").
+			Immutable().
+			Default(time.Now).
+			SchemaType(map[string]string{
+				dialect.MySQL: "datetime",
+			}),
+		field.Time("updated_at").
+			Default(time.Now).
+			SchemaType(map[string]string{
+				dialect.MySQL: "datetime",
+			}),
+		field.Time("deleted_at").
+			Optional().
+			Nillable().
+			SchemaType(map[string]string{
+				dialect.MySQL: "datetime",
+			}),
+	}
+}
+
+// Interceptors of the EntityCommonMixin.
+func (d EntityCommonMixin) Interceptors() []ent.Interceptor {
+	return softDeleteInterceptors(d)
+}
+
+// Hooks of the EntityCommonMixin.
+func (d EntityCommonMixin) Hooks() []ent.Hook {
+	return commonHooks(d)
+}
+
+// P adds a storage-level predicate to the queries and mutations.
+func (d EntityCommonMixin) P(w interface{ WhereP(...func(*sql.Selector)) }) {
+	p(d, w)
+}
+
+// Indexes of the EntityCommonMixin.
+func (EntityCommonMixin) Indexes() []ent.Index {
+	return []ent.Index{}
+}
+
 // Fields of the CommonMixin.
 func (CommonMixin) Fields() []ent.Field {
 	return commonFields()

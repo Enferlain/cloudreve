@@ -176,8 +176,6 @@ func init() {
 	entityDescUpdatedAt := entityMixinFields0[1].Descriptor()
 	// entity.DefaultUpdatedAt holds the default value on creation for the updated_at field.
 	entity.DefaultUpdatedAt = entityDescUpdatedAt.Default.(func() time.Time)
-	// entity.UpdateDefaultUpdatedAt holds the default value on update for the updated_at field.
-	entity.UpdateDefaultUpdatedAt = entityDescUpdatedAt.UpdateDefault.(func() time.Time)
 	// entityDescReferenceCount is the schema descriptor for reference_count field.
 	entityDescReferenceCount := entityFields[3].Descriptor()
 	// entity.DefaultReferenceCount holds the default value on creation for the reference_count field.
@@ -186,8 +184,6 @@ func init() {
 	entityDescHash := entityFields[4].Descriptor()
 	// entity.HashValidator is a validator for the "hash" field. It is called by the builders before save.
 	entity.HashValidator = entityDescHash.Validators[0].(func(string) error)
-	fileHooks := schema.File{}.Hooks()
-	file.Hooks[0] = fileHooks[0]
 	fileFields := schema.File{}.Fields()
 	_ = fileFields
 	// fileDescCreatedAt is the schema descriptor for created_at field.

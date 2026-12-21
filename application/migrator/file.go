@@ -162,11 +162,9 @@ func (m *Migrator) insertEntity(tx *ent.Tx, source string, entityType, policyID,
 	// find existing one
 	entityKey := strconv.Itoa(policyID) + "+" + source
 	if existingId, ok := m.state.EntitySources[entityKey]; ok {
-		upd := tx.Entity.UpdateOneID(existingId).AddReferenceCount(1)
-		if curr, getErr := tx.Entity.Get(context.Background(), existingId); getErr == nil {
-			upd.SetUpdatedAt(curr.UpdatedAt)
-		}
-		existing, err := upd.Save(context.Background())
+		existing, err := tx.Entity.UpdateOneID(existingId).
+			AddReferenceCount(1).
+			Save(context.Background())
 		if err == nil {
 			return existing, nil
 		}

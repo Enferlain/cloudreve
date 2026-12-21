@@ -39,6 +39,14 @@ func (eu *EntityUpdate) SetUpdatedAt(t time.Time) *EntityUpdate {
 	return eu
 }
 
+// SetNillableUpdatedAt sets the "updated_at" field if the given value is not nil.
+func (eu *EntityUpdate) SetNillableUpdatedAt(t *time.Time) *EntityUpdate {
+	if t != nil {
+		eu.SetUpdatedAt(*t)
+	}
+	return eu
+}
+
 // SetDeletedAt sets the "deleted_at" field.
 func (eu *EntityUpdate) SetDeletedAt(t time.Time) *EntityUpdate {
 	eu.mutation.SetDeletedAt(t)
@@ -307,9 +315,6 @@ func (eu *EntityUpdate) ClearStoragePolicy() *EntityUpdate {
 
 // Save executes the query and returns the number of nodes affected by the update operation.
 func (eu *EntityUpdate) Save(ctx context.Context) (int, error) {
-	if err := eu.defaults(); err != nil {
-		return 0, err
-	}
 	return withHooks(ctx, eu.sqlSave, eu.mutation, eu.hooks)
 }
 
@@ -333,18 +338,6 @@ func (eu *EntityUpdate) ExecX(ctx context.Context) {
 	if err := eu.Exec(ctx); err != nil {
 		panic(err)
 	}
-}
-
-// defaults sets the default values of the builder before save.
-func (eu *EntityUpdate) defaults() error {
-	if _, ok := eu.mutation.UpdatedAt(); !ok {
-		if entity.UpdateDefaultUpdatedAt == nil {
-			return fmt.Errorf("ent: uninitialized entity.UpdateDefaultUpdatedAt (forgotten import ent/runtime?)")
-		}
-		v := entity.UpdateDefaultUpdatedAt()
-		eu.mutation.SetUpdatedAt(v)
-	}
-	return nil
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -546,6 +539,14 @@ type EntityUpdateOne struct {
 // SetUpdatedAt sets the "updated_at" field.
 func (euo *EntityUpdateOne) SetUpdatedAt(t time.Time) *EntityUpdateOne {
 	euo.mutation.SetUpdatedAt(t)
+	return euo
+}
+
+// SetNillableUpdatedAt sets the "updated_at" field if the given value is not nil.
+func (euo *EntityUpdateOne) SetNillableUpdatedAt(t *time.Time) *EntityUpdateOne {
+	if t != nil {
+		euo.SetUpdatedAt(*t)
+	}
 	return euo
 }
 
@@ -830,9 +831,6 @@ func (euo *EntityUpdateOne) Select(field string, fields ...string) *EntityUpdate
 
 // Save executes the query and returns the updated Entity entity.
 func (euo *EntityUpdateOne) Save(ctx context.Context) (*Entity, error) {
-	if err := euo.defaults(); err != nil {
-		return nil, err
-	}
 	return withHooks(ctx, euo.sqlSave, euo.mutation, euo.hooks)
 }
 
@@ -856,18 +854,6 @@ func (euo *EntityUpdateOne) ExecX(ctx context.Context) {
 	if err := euo.Exec(ctx); err != nil {
 		panic(err)
 	}
-}
-
-// defaults sets the default values of the builder before save.
-func (euo *EntityUpdateOne) defaults() error {
-	if _, ok := euo.mutation.UpdatedAt(); !ok {
-		if entity.UpdateDefaultUpdatedAt == nil {
-			return fmt.Errorf("ent: uninitialized entity.UpdateDefaultUpdatedAt (forgotten import ent/runtime?)")
-		}
-		v := entity.UpdateDefaultUpdatedAt()
-		euo.mutation.SetUpdatedAt(v)
-	}
-	return nil
 }
 
 // check runs all checks and user-defined validators on the builder.

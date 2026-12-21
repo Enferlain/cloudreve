@@ -57,7 +57,7 @@ func (Entity) Edges() []ent.Edge {
 
 func (Entity) Mixin() []ent.Mixin {
 	return []ent.Mixin{
-		CommonMixin{},
+		EntityCommonMixin{},
 	}
 }
 
