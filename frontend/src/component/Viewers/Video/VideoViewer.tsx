@@ -10,7 +10,9 @@ import {
   useTheme,
 } from "@mui/material";
 import Artplayer from "artplayer";
-import { Setting as ArtSetting, SettingOption as ArtSettingOption } from "artplayer/types/setting";
+
+type ArtSetting = NonNullable<ConstructorParameters<typeof Artplayer>[0]["settings"]>[number];
+type ArtSettingOption = NonNullable<ArtSetting["selector"]>[number];
 import dayjs from "dayjs";
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -209,7 +211,7 @@ const VideoViewer = () => {
       art.autoHeight();
       art.autoSize();
     });
-    art.query(".art-video").addEventListener(
+    art.query(".art-video")?.addEventListener(
       "leavepictureinpicture",
       () => {
         art.pause();

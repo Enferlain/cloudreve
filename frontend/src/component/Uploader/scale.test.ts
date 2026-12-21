@@ -18,6 +18,26 @@ vi.mock("./core/api", () => ({
   deleteUploadSession: vi.fn().mockResolvedValue(undefined),
 }));
 
+// BenchUploader uses lightweight mock file objects (without Blob.slice) to
+// measure Pool scheduling overhead; stub store & sha256File here so the
+// benchmark measures Pool rather than 90,000 hashing exceptions. Production
+// Base.run() hashing remains unchanged.
+vi.mock("../../redux/store.ts", () => ({
+  store: {
+    getState: () => ({
+      siteConfig: { basic: { config: { upload_dedup: false } } },
+    }),
+  },
+}));
+
+vi.mock("./core/utils/helper.ts", async () => {
+  const actual = await vi.importActual<typeof import("./core/utils/helper.ts")>("./core/utils/helper.ts");
+  return {
+    ...actual,
+    sha256File: vi.fn().mockResolvedValue("0".repeat(64)),
+  };
+});
+
 import { PolicyType, StoragePolicy } from "../../api/explorer.ts";
 import Logger from "./core/logger.ts";
 import type UploadManager from "./core";

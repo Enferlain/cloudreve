@@ -1,8 +1,14 @@
 import { Box, BoxProps } from "@mui/material";
 import { fileExtension } from "../../../util";
 import Artplayer from "artplayer";
-import Option from "artplayer/types/option";
 import artplayerPluginChapter from "artplayer-plugin-chapter";
+
+type Option = ConstructorParameters<typeof Artplayer>[0];
+type DestroyablePlayer = { destroy: () => void };
+type ArtplayerWithMedia = Artplayer & {
+  hls?: DestroyablePlayer;
+  flv?: DestroyablePlayer;
+};
 import artplayerPluginHlsControl from "artplayer-plugin-hls-control";
 import { CrMaskedPrefix } from "./VideoViewer";
 import Hls, { FragmentLoaderConstructor, FragmentLoaderContext, HlsConfig, PlaylistLoaderConstructor } from "hls.js";
@@ -25,8 +31,9 @@ const playM3u8 =
     getEntityUrl?: (url: string) => Promise<string>,
   ) =>
   (video: HTMLVideoElement, url: string, art: Artplayer) => {
+    const mediaArt = art as ArtplayerWithMedia;
     if (Hls.isSupported()) {
-      if (art.hls) art.hls.destroy();
+      if (mediaArt.hls) mediaArt.hls.destroy();
       const hls = new Hls({
         fLoader: class extends (Hls.DefaultConfig.loader as {
           new (config: HlsConfig): InstanceType<typeof Hls.DefaultConfig.loader>;
@@ -91,7 +98,7 @@ const playM3u8 =
       });
       hls.loadSource(url);
       hls.attachMedia(video);
-      art.hls = hls;
+      mediaArt.hls = hls;
       hookMediaDestroy(art, "hls");
     } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = url;
@@ -101,8 +108,9 @@ const playM3u8 =
   };
 
 const playFlv = (video: HTMLVideoElement, url: string, art: Artplayer) => {
+  const mediaArt = art as ArtplayerWithMedia;
   if (mpegts.isSupported()) {
-    if (art.flv) art.flv.destroy();
+    if (mediaArt.flv) mediaArt.flv.destroy();
     const flv = mpegts.createPlayer(
       {
         type: "flv",
@@ -115,7 +123,7 @@ const playFlv = (video: HTMLVideoElement, url: string, art: Artplayer) => {
     );
     flv.attachMediaElement(video);
     flv.load();
-    art.flv = flv;
+    mediaArt.flv = flv;
     hookMediaDestroy(art, "flv");
   } else {
     art.notice.show = "Unsupported playback format: flv";
@@ -138,7 +146,7 @@ const hookMediaDestroy = (art: Artplayer, key: "hls" | "flv") => {
   flags.add(key);
   art.on("destroy", () => {
     try {
-      art[key]?.destroy();
+      (art as ArtplayerWithMedia)[key]?.destroy();
     } catch (e) {
       console.warn(`Failed to destroy ${key} player:`, e);
     }

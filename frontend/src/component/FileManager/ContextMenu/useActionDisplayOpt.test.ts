@@ -30,7 +30,6 @@ vi.mock("../FileManager.tsx", () => ({
 import fileManagerReducer, {
   applyListResponse,
   ContextMenuTypes,
-  FileManagerState,
 } from "../../../redux/fileManagerSlice.ts";
 import Boolset from "../../../util/boolset.ts";
 import { FileManagerIndex } from "../FileManager.tsx";
@@ -67,7 +66,7 @@ vi.mock("../../../redux/hooks.ts", () => ({
 
 import { getActionOpt } from "./useActionDisplayOpt.ts";
 
-function makeCap(...bits: NavigatorCapability[]): string {
+function makeCap(...bits: number[]): string {
   const bs = new Boolset();
   bits.forEach((b) => bs.set(b, true));
   return bs.toString();
@@ -93,7 +92,7 @@ describe("useActionDisplayOpt shared_with_me collaboration", () => {
 
   const readOnlyCap = makeCap(
     NavigatorCapability.download_file,
-    NavigatorCapability.list_file,
+    NavigatorCapability.list_children,
     NavigatorCapability.info,
     NavigatorCapability.enter_folder,
   );
@@ -147,7 +146,7 @@ describe("useActionDisplayOpt shared_with_me collaboration", () => {
       created_at: "",
       updated_at: "",
       owned: true,
-      capability: makeCap(NavigatorCapability.list_file, NavigatorCapability.enter_folder),
+      capability: makeCap(NavigatorCapability.list_children, NavigatorCapability.enter_folder),
     };
     const rootOpt = getActionOpt([], undefined, ContextMenuTypes.new, syntheticRoot, FileManagerIndex.main);
     expect(rootOpt.showCreateFolder).toBe(false);
@@ -209,7 +208,7 @@ describe("useActionDisplayOpt shared_with_me collaboration", () => {
           context_hint: "",
         },
       }),
-    ) as Record<number, FileManagerState>;
+    );
 
     expect(initial[0].tree["cloudreve://shared_with_me/eVTW"]?.file?.name).toBe("Family Shared");
   });
