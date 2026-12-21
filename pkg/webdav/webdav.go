@@ -259,6 +259,22 @@ func handleMkcol(c *gin.Context, user *ent.User, fm manager.FileManager) (status
 	return http.StatusCreated, nil
 }
 
+// parseWebDAVMtime parses an optional X-OC-Mtime header (Unix seconds, integer;
+// supports epoch 0 and negative pre-1970 timestamps). Returns nil when absent
+// or unparseable so missing timestamps are never conflated with epoch 0.
+func parseWebDAVMtime(h string) *time.Time {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return nil
+	}
+	secs, err := strconv.ParseInt(h, 10, 64)
+	if err != nil {
+		return nil
+	}
+	t := time.Unix(secs, 0).UTC()
+	return &t
+}
+
 func handlePut(c *gin.Context, user *ent.User, fm manager.FileManager) (status int, err error) {
 	if davWriteForbidden(user) {
 		return http.StatusForbidden, nil
@@ -323,11 +339,13 @@ func handlePut(c *gin.Context, user *ent.User, fm manager.FileManager) (status i
 		}
 	}
 
+	davMtime := parseWebDAVMtime(c.Request.Header.Get("X-OC-Mtime"))
 	fileData := &fs.UploadRequest{
 		Props: &fs.UploadProps{
-			Uri: uri,
-			//MimeType: c.Request.Header.Get("Content-Type"),
-			Size: fileSize,
+			Uri:                  uri,
+			Size:                 fileSize,
+			LastModified:         davMtime,
+			LastModifiedIsSource: davMtime != nil,
 		},
 		File: rc,
 		Mode: fs.ModeOverwrite,
@@ -446,11 +464,14 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 
 	if session == nil {
 		ttl := dep.SettingProvider().UploadSessionTTL(ctx)
+		davMtime := parseWebDAVMtime(c.Request.Header.Get("X-OC-Mtime"))
 		cred, err := m.CreateUploadSession(ctx, &fs.UploadRequest{
 			Props: &fs.UploadProps{
-				Uri:      uri,
-				Size:     cr.total,
-				ExpireAt: time.Now().Add(ttl),
+				Uri:                  uri,
+				Size:                 cr.total,
+				LastModified:         davMtime,
+				LastModifiedIsSource: davMtime != nil,
+				ExpireAt:             time.Now().Add(ttl),
 			},
 			Mode: fs.ModeOverwrite,
 		})

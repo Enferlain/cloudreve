@@ -177,7 +177,7 @@ export default abstract class Base {
           uri: crUri.toString(),
           size: this.task.file.size,
           policy_id: this.task.policy.id,
-          last_modified: this.task.file.lastModified,
+          last_modified: Number.isFinite(this.task.file.lastModified) ? this.task.file.lastModified : undefined,
           mime_type: this.task.file.type,
           entity_type: this.task.overwrite ? "version" : undefined,
           encryption_supported:

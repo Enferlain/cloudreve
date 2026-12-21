@@ -500,6 +500,8 @@ pub struct UploadSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, String>>,

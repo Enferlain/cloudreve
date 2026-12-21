@@ -60,8 +60,10 @@ pub struct UploadParams {
     pub file_size: u64,
     /// File MIME type (optional)
     pub mime_type: Option<String>,
-    /// Last modified timestamp (optional)
+    /// Last modified timestamp in Unix milliseconds (optional; signed for pre-1970)
     pub last_modified: Option<i64>,
+    /// Original source creation/birth timestamp in Unix milliseconds (optional; signed for pre-1970)
+    pub source_created_at: Option<i64>,
     /// Whether to overwrite existing file (creates new version)
     pub overwrite: bool,
     /// Previous version ETag (optional)
@@ -271,6 +273,7 @@ impl Uploader {
             size: params.file_size as i64,
             policy_id: "".to_string(),
             last_modified: params.last_modified,
+            source_created_at: params.source_created_at,
             previous: if params.previous_version.is_empty() {
                 None
             } else {

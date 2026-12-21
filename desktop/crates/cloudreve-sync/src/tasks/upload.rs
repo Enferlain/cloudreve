@@ -473,11 +473,8 @@ impl<'a> UploadTask<'a> {
                 remote_uri: uri.clone(),
                 file_size: before.size,
                 mime_type: None, // Could be detected from file extension
-                last_modified: before.modified.map(|t| {
-                    t.duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64
-                }),
+                last_modified: before.modified.and_then(system_time_to_unix_ms),
+                source_created_at: before.created.and_then(system_time_to_unix_ms),
                 overwrite: attempt > 0 || !is_new_file || self.task.payload.force_override,
                 previous_version: if attempt > 0 {
                     String::new()
@@ -643,6 +640,17 @@ impl<'a> UploadTask<'a> {
 struct FileSnapshot {
     size: u64,
     modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+fn system_time_to_unix_ms(t: SystemTime) -> Option<i64> {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).ok(),
+        Err(e) => {
+            let d = e.duration();
+            i64::try_from(d.as_millis()).ok().and_then(i64::checked_neg)
+        }
+    }
 }
 
 fn capture_file_snapshot(path: &Path) -> Result<FileSnapshot> {
@@ -651,6 +659,7 @@ fn capture_file_snapshot(path: &Path) -> Result<FileSnapshot> {
     Ok(FileSnapshot {
         size: meta.len(),
         modified: meta.modified().ok(),
+        created: meta.created().ok(),
     })
 }
 
@@ -674,6 +683,19 @@ mod tests {
     }
 
     #[test]
+    fn system_time_to_unix_ms_preserves_epoch_and_pre_1970() {
+        assert_eq!(system_time_to_unix_ms(SystemTime::UNIX_EPOCH), Some(0));
+        assert_eq!(
+            system_time_to_unix_ms(SystemTime::UNIX_EPOCH + Duration::from_millis(1234)),
+            Some(1234)
+        );
+        assert_eq!(
+            system_time_to_unix_ms(SystemTime::UNIX_EPOCH - Duration::from_millis(86_400_000)),
+            Some(-86_400_000)
+        );
+    }
+
+    #[test]
     fn snapshot_detects_size_or_mtime_change() {
         let tmp = NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"abc").unwrap();
@@ -686,6 +708,7 @@ mod tests {
         let shifted = FileSnapshot {
             size: before.size,
             modified: before.modified.map(|t| t + Duration::from_secs(2)),
+            created: before.created,
         };
         assert!(!snapshots_match(&before, &shifted));
     }

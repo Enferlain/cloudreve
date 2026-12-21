@@ -24,6 +24,8 @@ export interface FileResponse {
   name: string;
   created_at: string;
   updated_at: string;
+  source_created_at?: string;
+  last_modified_is_source?: boolean;
   size: number;
   metadata?: {
     [key: string]: string;
@@ -576,6 +578,7 @@ export interface UploadSessionRequest {
   size: number;
   policy_id: string;
   last_modified?: number;
+  source_created_at?: number;
   entity_type?: string;
   metadata?: {
     [key: string]: string;
