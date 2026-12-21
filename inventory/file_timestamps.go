@@ -7,11 +7,13 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 )
 
-// UpgradeTimestampOptions carries optional source timestamp provenance for
-// UpgradePlaceholder without altering legacy callers.
+// UpgradeTimestampOptions carries optional source timestamp provenance and
+// server-side hash verification state for UpgradePlaceholder without altering
+// legacy callers.
 type UpgradeTimestampOptions struct {
 	SourceCreatedAt      *time.Time
 	LastModifiedIsSource bool
+	HashVerified         bool
 }
 
 func cloneFileProps(src *types.FileProps) *types.FileProps {

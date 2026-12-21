@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/cloudreve/Cloudreve/v4/ent"
@@ -156,6 +157,7 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		return nil, serializer.NewError(serializer.CodePolicyNotAllowed, "Storage policy is suspended", nil)
 	}
 
+	req.Props.Hash = strings.ToLower(req.Props.Hash)
 	// Rapid upload check before physical policy capacity / overflow spillover:
 	// when the uploader asserted a content hash and a completed unencrypted
 	// identical entity already exists within the configured dedup scope, no new
@@ -356,6 +358,7 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 			EntityType:           req.Props.EntityType,
 			Metadata:             req.Props.Metadata,
 			ClientSideEncrypted:  req.Props.ClientSideEncrypted,
+			Hash:                 req.Props.Hash,
 		},
 		FileID:         fileId,
 		NewFileCreated: !fileExisted,
@@ -425,6 +428,7 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 	err = fc.UpgradePlaceholder(ctx, filePrivate.Model, session.Props.LastModified, session.EntityID, entityType, inventory.UpgradeTimestampOptions{
 		SourceCreatedAt:      session.Props.SourceCreatedAt,
 		LastModifiedIsSource: session.Props.LastModifiedIsSource,
+		HashVerified:         session.Props.HashVerified,
 	})
 	if err != nil {
 		_ = inventory.Rollback(tx)
@@ -495,7 +499,7 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 // - File unlocked, upload session not valid
 func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string, session *fs.UploadSession) ([]fs.Entity, *fs.IndexDiff, error) {
 	// Get placeholder file
-	file, err := f.Get(ctx, path, WithFileEntities(), WithNotRoot())
+	file, err := f.Get(ctx, path, WithFileEntities(), WithFilePublicMetadata(), WithNotRoot())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get placeholder file: %w", err)
 	}
@@ -543,9 +547,12 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 		return nil, nil, nil
 	}
 
-	// Remove upload session metadata
-	if err := f.fileClient.RemoveMetadata(ctx, filePrivate.Model, MetadataUploadSessionID, ThumbDisabledKey); err != nil {
-		return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to remove upload session metadata", err)
+	// Only clear upload-session metadata when it belongs to this session so a
+	// concurrent upload/overwrite session on the same file is not disrupted.
+	if currentSID, ok := filePrivate.Metadata()[MetadataUploadSessionID]; ok && currentSID == sessionID {
+		if err := f.fileClient.RemoveMetadata(ctx, filePrivate.Model, MetadataUploadSessionID, ThumbDisabledKey); err != nil {
+			return nil, nil, serializer.NewError(serializer.CodeDBError, "Failed to remove upload session metadata", err)
+		}
 	}
 
 	if session != nil && session.LockToken != "" {

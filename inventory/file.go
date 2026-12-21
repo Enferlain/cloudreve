@@ -1186,11 +1186,27 @@ func (f *fileClient) UpgradePlaceholder(ctx context.Context, file *ent.File, mod
 		return fmt.Errorf("no identity with id %d entity for file %d", entityId, file.ID)
 	}
 
+	// Idempotent retry: if this placeholder was already upgraded and promoted
+	// to primary_entity, do not rewrite timestamps or props.
+	if placeholder.UploadSessionID == nil && (entityType != types.EntityTypeVersion || file.PrimaryEntity == placeholder.ID) {
+		return nil
+	}
+
 	stm := f.client.Entity.
 		UpdateOne(placeholder).
 		ClearUploadSessionID()
 	if modifiedAt != nil {
 		stm.SetUpdatedAt(*modifiedAt)
+	}
+	if opt.HashVerified {
+		ep := &types.EntityProps{}
+		if placeholder.Props != nil {
+			copied := *placeholder.Props
+			ep = &copied
+		}
+		ep.HashVerified = true
+		stm.SetProps(ep)
+		placeholder.Props = ep
 	}
 
 	if err := stm.Exec(ctx); err != nil {
@@ -1843,6 +1859,11 @@ func (f *fileClient) FindEntityByHash(ctx context.Context, hash string, size int
 		}
 		for _, c := range candidates {
 			if c.Props != nil && c.Props.EncryptMetadata != nil {
+				continue
+			}
+			// Only independently server-verified hashes are eligible for dedup.
+			// Legacy client-asserted hashes without HashVerified remain ineligible.
+			if c.Props == nil || !c.Props.HashVerified {
 				continue
 			}
 			return c, nil

@@ -288,6 +288,11 @@ type (
 		// entity recycling. Entities reaching the threshold are force-removed
 		// from the DB so one un-deletable blob cannot stall the sweep forever.
 		RecycleFailCount int `json:"recycle_fail_count,omitempty"`
+		// HashVerified is true only after the server independently hashed the
+		// stored physical blob and confirmed it matches entities.hash. Legacy
+		// or unverified client-asserted hashes remain false and ineligible for
+		// deduplication.
+		HashVerified bool `json:"hash_verified,omitempty"`
 	}
 
 	Cipher string

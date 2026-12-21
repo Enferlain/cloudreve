@@ -2,10 +2,14 @@ package manager
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -347,13 +351,17 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 	}
 
 	total := expectedChunkCount(&fresh)
-	// If completion has already been claimed by a previous caller (e.g. a
-	// duplicate chunk retry after the server-side write succeeded), do not
-	// re-trigger CompleteUpload.
-	alreadyComplete := len(fresh.ChunksReceived) >= total
+	if fresh.Completed {
+		return false, nil
+	}
 
 	// Idempotent add: recording the same chunk index twice is a no-op.
 	fresh.ChunksReceived[chunkIndex] = struct{}{}
+	allReceived := len(fresh.ChunksReceived) >= total
+	claimFinalization := allReceived && !fresh.Finalizing
+	if claimFinalization {
+		fresh.Finalizing = true
+	}
 
 	// Persist the updated tracker unconditionally so retries, subsequent
 	// chunks, and completion state survive across requests.
@@ -362,10 +370,12 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 		return false, fmt.Errorf("failed to persist upload session progress: %w", err)
 	}
 
-	// Only the caller that transitioned the tracker from incomplete to
-	// complete is allowed to trigger CompleteUpload.
-	if !alreadyComplete && len(fresh.ChunksReceived) >= total {
+	// Trigger CompleteUpload when all chunks are received and no other worker
+	// is currently finalizing (a previous failed CompleteUpload clears Finalizing
+	// so the next retry re-attempts finalization cleanly).
+	if claimFinalization {
 		session.ChunksReceived = fresh.ChunksReceived
+		session.Finalizing = true
 		return true, nil
 	}
 	return false, nil
@@ -428,19 +438,106 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 		return false, fmt.Errorf("unexpected upload session type in KV")
 	}
 
-	alreadyComplete := rangesCoverFull(fresh.RangesReceived, fresh.Props.Size)
+	if fresh.Completed {
+		return false, nil
+	}
 	fresh.RangesReceived = mergeByteRanges(fresh.RangesReceived, offset, offset+length)
+	allReceived := rangesCoverFull(fresh.RangesReceived, fresh.Props.Size)
+	claimFinalization := allReceived && !fresh.Finalizing
+	if claimFinalization {
+		fresh.Finalizing = true
+	}
 
 	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
 	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl); err != nil {
 		return false, fmt.Errorf("failed to persist upload session progress: %w", err)
 	}
 
-	if !alreadyComplete && rangesCoverFull(fresh.RangesReceived, fresh.Props.Size) {
+	if claimFinalization {
 		session.RangesReceived = fresh.RangesReceived
+		session.Finalizing = true
 		return true, nil
 	}
 	return false, nil
+}
+
+// releaseUploadFinalization clears Finalizing after a failed CompleteUpload so
+// the next retry can safely re-attempt finalization while keeping received
+// chunks/ranges intact.
+func (m *manager) releaseUploadFinalization(session *fs.UploadSession) {
+	if session == nil || session.Props == nil || m.kv == nil {
+		return
+	}
+	sessionID := session.Props.UploadSessionID
+	if sessionID == "" {
+		return
+	}
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	raw, ok := m.kv.Get(UploadSessionCachePrefix + sessionID)
+	if !ok {
+		return
+	}
+	fresh, ok := raw.(fs.UploadSession)
+	if !ok || fresh.Completed || !fresh.Finalizing {
+		return
+	}
+	fresh.Finalizing = false
+	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
+	_ = m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl)
+}
+
+func (m *manager) markUploadCompleted(session *fs.UploadSession) {
+	if session == nil || session.Props == nil || m.kv == nil {
+		return
+	}
+	sessionID := session.Props.UploadSessionID
+	if sessionID == "" {
+		return
+	}
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	_ = m.kv.Delete(UploadSessionCachePrefix, sessionID)
+	releaseUploadSessionLock(sessionID)
+}
+
+// verifyLocalEntityHash computes SHA-256 of the stored physical file on local
+// unencrypted policies when a client supplied a hash, rejecting mismatches
+// before completion and marking HashVerified=true only on an exact match.
+func (m *manager) verifyLocalEntityHash(ctx context.Context, d driver.Handler, session *fs.UploadSession) error {
+	if session == nil || session.Props == nil || session.Policy == nil {
+		return nil
+	}
+	if session.Policy.Type != types.PolicyTypeLocal || session.EncryptMetadata != nil || session.Props.ClientSideEncrypted {
+		return nil
+	}
+	expected := strings.ToLower(session.Props.Hash)
+	if expected == "" {
+		return nil
+	}
+	if session.Props.SavePath == "" {
+		return serializer.NewError(serializer.CodeInternalSetting, "Missing stored path for hash verification", nil)
+	}
+	f, err := d.Open(ctx, session.Props.SavePath)
+	if err != nil {
+		return serializer.NewError(serializer.CodeIOFailed, "Failed to open uploaded file for hash verification", err)
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return serializer.NewError(serializer.CodeIOFailed, "Failed to read uploaded file for hash verification", err)
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != expected {
+		return serializer.NewError(serializer.CodeParamErr, fmt.Sprintf("Uploaded content hash mismatch (expected %s, got %s)", expected, actual), nil)
+	}
+	session.Props.HashVerified = true
+	return nil
 }
 
 func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string) error {
@@ -519,10 +616,17 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 func (m *manager) CompleteUpload(ctx context.Context, session *fs.UploadSession) (fs.File, error) {
 	d, err := m.GetStorageDriver(ctx, m.CastStoragePolicyOnSlave(ctx, session.Policy))
 	if err != nil {
+		m.releaseUploadFinalization(session)
 		return nil, err
 	}
 
 	if err := d.CompleteUpload(ctx, session); err != nil {
+		m.releaseUploadFinalization(session)
+		return nil, err
+	}
+
+	if err := m.verifyLocalEntityHash(ctx, d, session); err != nil {
+		m.releaseUploadFinalization(session)
 		return nil, err
 	}
 
@@ -533,6 +637,7 @@ func (m *manager) CompleteUpload(ctx context.Context, session *fs.UploadSession)
 	if m.fs != nil {
 		file, err = m.fs.CompleteUpload(ctx, session)
 		if err != nil {
+			m.releaseUploadFinalization(session)
 			return nil, fmt.Errorf("failed to complete upload: %w", err)
 		}
 
@@ -548,9 +653,8 @@ func (m *manager) CompleteUpload(ctx context.Context, session *fs.UploadSession)
 	}
 
 	m.onNewEntityUploaded(ctx, session, d, ownerId)
-	// Remove upload session
-	_ = m.kv.Delete(UploadSessionCachePrefix, session.Props.UploadSessionID)
-	releaseUploadSessionLock(session.Props.UploadSessionID)
+	// Mark completed and remove upload session from KV.
+	m.markUploadCompleted(session)
 	return file, nil
 }
 

@@ -154,24 +154,40 @@ export default abstract class Base {
     this.logger.info("Start upload task, create upload session...");
     this.transit(Status.preparing);
     const cachedInfo = utils.getResumeCtx(this.task, this.logger);
-    if (cachedInfo == null) {
+    // Compute full content SHA-256 to establish reliable source identity for
+    // both resume verification and (for unencrypted policies when dedup is
+    // enabled) server-side dedup. Never reuse a cached session without an
+    // exact full-content SHA-256 match.
+    const { store } = await import("../../../../redux/store.ts");
+    const dedupEnabled = !!store.getState().siteConfig.basic.config.upload_dedup && !this.task.policy.encryption;
+    const isResumable = cachedInfo != null || resumePolicy.includes(this.task.policy.type);
+    let sourceSha256: string | undefined;
+    if (dedupEnabled || isResumable) {
+      try {
+        sourceSha256 = await utils.sha256File(this.task.file);
+      } catch (e) {
+        this.logger.warn("Failed to compute full SHA-256 for upload identity:", e);
+      }
+    }
+    this.task.sourceSha256 = sourceSha256;
+
+    const canResume =
+      cachedInfo != null &&
+      !!sourceSha256 &&
+      !!cachedInfo.sourceSha256 &&
+      cachedInfo.sourceSha256 === sourceSha256;
+
+    if (cachedInfo != null && !canResume) {
+      this.logger.warn("Cached upload session does not match current file SHA-256; starting fresh upload.");
+      utils.removeResumeCtx(this.task, this.logger);
+    }
+
+    if (!canResume) {
       const crUri = new CrUri(this.task.dst);
       crUri.join(this.task.name);
-      // Content hash enables server-side dedup / instant upload. Skipped for
-      // encrypted policies: the blob is ciphertext with a random IV, so a
-      // plaintext hash would never match — and storing it would leak content
-      // identity.
-      let hash: string | undefined;
-      // Imported lazily: a static edge to the redux store creates an
-      // initialization cycle (store -> slices -> uploader core -> store).
-      const { store } = await import("../../../../redux/store.ts");
-      if (store.getState().siteConfig.basic.config.upload_dedup && !this.task.policy.encryption) {
-        try {
-          hash = await utils.sha256File(this.task.file);
-        } catch (e) {
-          this.logger.warn("Failed to hash file for dedup, uploading without hash:", e);
-        }
-      }
+      // Never send plaintext hash for encrypted policies (ciphertext uses a
+      // random IV and sending plaintext hash would leak content identity).
+      const hash = dedupEnabled ? sourceSha256 : undefined;
       this.task.session = await createUploadSession(
         {
           uri: crUri.toString(),
@@ -188,10 +204,10 @@ export default abstract class Base {
       );
       this.logger.info("Upload session created:", this.task.session);
     } else {
-      this.task.session = cachedInfo.session;
+      this.task.session = cachedInfo!.session;
       this.task.resumed = true;
-      this.task.chunkProgress = cachedInfo.chunkProgress;
-      this.logger.info("Resume upload from cached ctx:", cachedInfo);
+      this.task.chunkProgress = cachedInfo!.chunkProgress;
+      this.logger.info("Resume upload from verified cached ctx:", cachedInfo);
     }
 
     if (this.task.session?.rapid_uploaded) {

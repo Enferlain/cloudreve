@@ -19,6 +19,10 @@ export interface Task {
   chunkProgress: ChunkProgress[];
   resumed: boolean;
   overwrite?: boolean;
+  // Full content SHA-256 verified locally before reusing any cached resume
+  // session (kept local-only for encrypted policies so content identity is
+  // never leaked to the server).
+  sourceSha256?: string;
 }
 
 type _Nullable<T> = T | null;
