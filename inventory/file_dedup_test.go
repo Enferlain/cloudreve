@@ -105,6 +105,46 @@ func TestFindEntityByHash(t *testing.T) {
 		SaveX(ctx)
 	_, err = fc.FindEntityByHash(ctx, "bbbb", 60, u.ID, false)
 	require.True(t, ent.IsNotFound(err))
+
+	// Encrypted entity (even with matching hash/size/refcount): excluded
+	client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource("cloudreve/encrypted").
+		SetSize(70).
+		SetHash("cccc").
+		SetReferenceCount(1).
+		SetCreatedBy(u.ID).
+		SetStoragePolicyEntities(p.ID).
+		SetProps(&types.EntityProps{
+			EncryptMetadata: &types.EncryptMetadata{
+				Algorithm: types.CipherAES256CTR,
+			},
+		}).
+		SaveX(ctx)
+	_, err = fc.FindEntityByHash(ctx, "cccc", 70, u.ID, false)
+	require.True(t, ent.IsNotFound(err))
+	_, err = fc.FindEntityByHash(ctx, "cccc", 70, u.ID, true)
+	require.True(t, ent.IsNotFound(err))
+
+	// Unencrypted entity with same hash/size is still matched even when a newer encrypted one exists.
+	plain := mkHashedEntity(client, ctx, u, p, "dddd", 80)
+	client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource("cloudreve/encrypted-newer").
+		SetSize(80).
+		SetHash("dddd").
+		SetReferenceCount(1).
+		SetCreatedBy(u.ID).
+		SetStoragePolicyEntities(p.ID).
+		SetProps(&types.EntityProps{
+			EncryptMetadata: &types.EncryptMetadata{
+				Algorithm: types.CipherAES256CTR,
+			},
+		}).
+		SaveX(ctx)
+	found, err = fc.FindEntityByHash(ctx, "dddd", 80, u.ID, false)
+	require.NoError(t, err)
+	require.Equal(t, plain.ID, found.ID)
 }
 
 func TestCreateFileLinkedEntity(t *testing.T) {

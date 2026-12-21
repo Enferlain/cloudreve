@@ -215,11 +215,12 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 	}
 
 	// Rapid upload: when the uploader asserted a content hash and a
-	// completed identical entity already exists within the configured
-	// dedup scope, the file is materialized from that entity and no
-	// transfer happens.
+	// completed unencrypted identical entity already exists within the
+	// configured dedup scope, the file is materialized from that entity and no
+	// transfer happens. Encrypted policies never participate in dedup.
 	var rapidEntity *ent.Entity
-	if !fileExisted && req.ImportFrom == nil && req.Props.Hash != "" {
+	if !fileExisted && req.ImportFrom == nil && req.Props.Hash != "" &&
+		!policy.Settings.Encryption && encryptMetadata == nil {
 		if scope := f.settingClient.DBFS(ctx).DedupScope; scope != "off" {
 			candidate, err := f.fileClient.FindEntityByHash(ctx, req.Props.Hash, req.Props.Size, ancestor.Owner().ID, scope == "global")
 			if err != nil && !ent.IsNotFound(err) {
@@ -291,6 +292,14 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 	}
 
 	if rapidEntity != nil {
+		// Persist caller-supplied metadata (matching CompleteUpload for normal
+		// uploads) before committing the instant upload transaction.
+		if len(req.Props.Metadata) > 0 {
+			if err := fc.UpsertMetadata(ctx, targetFile, req.Props.Metadata, nil); err != nil {
+				_ = inventory.Rollback(dbTx)
+				return nil, serializer.NewError(serializer.CodeDBError, "Failed to persist rapid upload metadata", err)
+			}
+		}
 		// Instant upload is complete at this point — no session metadata
 		// or transfer lock is needed.
 		if err := inventory.CommitWithStorageDiff(ctx, dbTx, f.l, f.userClient); err != nil {
@@ -302,6 +311,7 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 				Uri:           req.Props.Uri,
 				Size:          req.Props.Size,
 				LastModified:  req.Props.LastModified,
+				Metadata:      req.Props.Metadata,
 				RapidUploaded: true,
 			},
 			FileID:         fileId,

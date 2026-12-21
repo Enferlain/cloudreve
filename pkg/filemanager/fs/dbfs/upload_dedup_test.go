@@ -155,6 +155,58 @@ func TestPrepareUploadRapid(t *testing.T) {
 	require.False(t, s.Props.RapidUploaded)
 }
 
+func TestPrepareUploadRapidPreservesMetadataAndBlocksEncryptedPolicy(t *testing.T) {
+	client := enttest.Open(t, "sqlite3", "file:"+t.Name()+"?mode=memory&cache=shared")
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	ctx := context.Background()
+
+	u, p, f := dedupUploadFixture(t, client, "owner", 1<<40)
+	existing := seedCompletedEntity(t, client, u, p, dedupTestHash, 1024)
+
+	// Rapid upload persists req.Props.Metadata independently on the new logical file.
+	req := uploadReq(t, f.hasher, u, "tagged.txt", 1024, dedupTestHash)
+	req.Props.Metadata = map[string]string{"tag:color": "#ff0000", "props:note": "hello"}
+	s, err := f.PrepareUpload(ctx, req)
+	require.NoError(t, err)
+	require.True(t, s.Props.RapidUploaded)
+	require.Equal(t, existing.ID, s.EntityID)
+	require.Equal(t, req.Props.Metadata, s.Props.Metadata)
+
+	loaded, err := f.Get(ctx, req.Props.Uri, WithFilePublicMetadata())
+	require.NoError(t, err)
+	require.Equal(t, "#ff0000", loaded.Metadata()["tag:color"])
+	require.Equal(t, "hello", loaded.Metadata()["props:note"])
+
+	// Encrypted policy must never rapid-upload against an existing entity even when hash matches.
+	encPolicy := client.StoragePolicy.Create().SetName("enc-local").SetType("local").
+		SetStatus(storagepolicy.StatusActive).
+		SetSettings(&types.PolicySetting{Encryption: true}).SaveX(ctx)
+	encGroup := client.Group.Create().SetName("enc-g").SetPermissions(&boolset.BooleanSet{}).
+		SetMaxStorage(1 << 40).SetStoragePolicies(encPolicy).SaveX(ctx)
+	encUser := client.User.Create().SetEmail("enc@example.com").SetNick("enc").SetGroup(encGroup).SaveX(ctx)
+	encUser.SetGroup(encGroup)
+	client.File.Create().SetName(inventory.RootFolderName).
+		SetType(int(types.FileTypeFolder)).SetOwner(encUser).SaveX(ctx)
+	encFS := &DBFS{
+		user:                encUser,
+		navigators:          make(map[string]Navigator),
+		fileClient:          f.fileClient,
+		userClient:          f.userClient,
+		storagePolicyClient: f.storagePolicyClient,
+		activityClient:      f.activityClient,
+		settingClient:       dedupSettingProvider{scope: "global"},
+		hasher:              f.hasher,
+		l:                   f.l,
+		ls:                  f.ls,
+		eventHub:            stubEventHub{},
+	}
+	encReq := uploadReq(t, encFS.hasher, encUser, "secret.txt", 1024, dedupTestHash)
+	encSession, err := encFS.PrepareUpload(ctx, encReq)
+	require.NoError(t, err)
+	require.False(t, encSession.Props.RapidUploaded)
+	require.NotEqual(t, existing.ID, encSession.EntityID)
+}
+
 func TestPrepareUploadRapidScopeOff(t *testing.T) {
 	client := enttest.Open(t, "sqlite3", "file:"+t.Name()+"?mode=memory&cache=shared")
 	t.Cleanup(func() { require.NoError(t, client.Close()) })

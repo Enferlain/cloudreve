@@ -1720,7 +1720,28 @@ func (f *fileClient) FindEntityByHash(ctx context.Context, hash string, size int
 		query = query.Where(entity.CreatedBy(creatorID))
 	}
 
-	return query.Order(ent.Desc(entity.FieldID)).First(ctx)
+	// Skip entities carrying at-rest encryption metadata: ciphertext uses a
+	// per-entity key/IV and must not be deduplicated across uploads. Filtering
+	// in Go keeps behavior portable across SQLite, PostgreSQL, and MySQL.
+	const pageSize = 32
+	for offset := 0; ; offset += pageSize {
+		candidates, err := query.Clone().Order(ent.Desc(entity.FieldID)).Limit(pageSize).Offset(offset).All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidates) == 0 {
+			return nil, &ent.NotFoundError{}
+		}
+		for _, c := range candidates {
+			if c.Props != nil && c.Props.EncryptMetadata != nil {
+				continue
+			}
+			return c, nil
+		}
+		if len(candidates) < pageSize {
+			return nil, &ent.NotFoundError{}
+		}
+	}
 }
 
 func (f *fileClient) ListEntities(ctx context.Context, args *ListEntityParameters) (*ListEntityResult, error) {
