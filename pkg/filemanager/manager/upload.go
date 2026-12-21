@@ -409,6 +409,9 @@ func (m *manager) MarkChunkUploaded(ctx context.Context, session *fs.UploadSessi
 	if fresh.Completed {
 		return false, nil
 	}
+	if fresh.Canceling {
+		return false, fs.ErrLockConflict.WithError(fmt.Errorf("upload session is being cancelled"))
+	}
 
 	// Idempotent add: recording the same chunk index twice is a no-op.
 	fresh.ChunksReceived[chunkIndex] = struct{}{}
@@ -497,6 +500,9 @@ func (m *manager) MarkRangeUploaded(ctx context.Context, session *fs.UploadSessi
 
 	if fresh.Completed {
 		return false, nil
+	}
+	if fresh.Canceling {
+		return false, fs.ErrLockConflict.WithError(fmt.Errorf("upload session is being cancelled"))
 	}
 	fresh.RangesReceived = mergeByteRanges(fresh.RangesReceived, offset, offset+length)
 	allReceived := rangesCoverFull(fresh.RangesReceived, fresh.Props.Size)
@@ -710,6 +716,30 @@ var openForHashVerify = func(ctx context.Context, d driver.Handler, path string)
 	return d.Open(ctx, path)
 }
 
+// SetFinalizationTimingForTest overrides the finalization lease and heartbeat
+// intervals for integration tests and returns a restore callback.
+func SetFinalizationTimingForTest(lease, heartbeat time.Duration) func() {
+	origLease, origHB := uploadFinalizationLease, uploadFinalizationHeartbeatInterval
+	uploadFinalizationLease = lease
+	uploadFinalizationHeartbeatInterval = heartbeat
+	return func() {
+		uploadFinalizationLease = origLease
+		uploadFinalizationHeartbeatInterval = origHB
+	}
+}
+
+// SetOpenForHashVerifyForTest overrides hash-verification file opening for
+// integration tests and returns a restore callback.
+func SetOpenForHashVerifyForTest(fn func(ctx context.Context, path string, open func() (*os.File, error)) (*os.File, error)) func() {
+	orig := openForHashVerify
+	openForHashVerify = func(ctx context.Context, d driver.Handler, path string) (*os.File, error) {
+		return fn(ctx, path, func() (*os.File, error) { return d.Open(ctx, path) })
+	}
+	return func() {
+		openForHashVerify = orig
+	}
+}
+
 // verifyLocalEntityHash computes SHA-256 of the stored physical file on local
 // unencrypted policies when a client supplied a hash, rejecting mismatches
 // before completion and marking HashVerified=true only on an exact match.
@@ -745,29 +775,81 @@ func (m *manager) verifyLocalEntityHash(ctx context.Context, d driver.Handler, s
 	return nil
 }
 
-func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string) error {
-	// Get upload session
-	var session *fs.UploadSession
+func (m *manager) claimCancelUploadSession(sessionID string) (*fs.UploadSession, bool, error) {
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	sessionRaw, ok := m.kv.Get(UploadSessionCachePrefix + sessionID)
-	if ok {
-		sessionTyped := sessionRaw.(fs.UploadSession)
-		session = &sessionTyped
-		// Never cancel, overwrite, or delete storage/tombstones for an upload
-		// that already committed successfully.
-		if session.Completed {
-			return nil
+	if !ok {
+		return nil, false, nil
+	}
+	sessionTyped, ok := sessionRaw.(fs.UploadSession)
+	if !ok {
+		return nil, false, nil
+	}
+	// Never cancel, overwrite, or delete storage/tombstones for an upload
+	// that already committed successfully.
+	if sessionTyped.Completed {
+		return &sessionTyped, true, nil
+	}
+	// Never cancel an upload while another worker holds an unexpired
+	// finalization lease (e.g. during SHA-256 verification or DB commit).
+	if sessionTyped.Finalizing && !CanClaimUploadFinalization(&sessionTyped, time.Now()) {
+		return &sessionTyped, false, fs.ErrLockConflict.WithError(fmt.Errorf("cannot cancel upload while finalization is in progress"))
+	}
+	// Mark Canceling atomically so no concurrent chunk/range upload can claim
+	// Finalizing while fs.CancelUploadSession / storage teardown runs.
+	if !sessionTyped.Canceling {
+		sessionTyped.Canceling = true
+		ttl := finalizationSessionTTL(sessionTyped.Props.ExpireAt, true)
+		if err := m.kv.Set(UploadSessionCachePrefix+sessionID, sessionTyped, ttl); err != nil {
+			return &sessionTyped, false, fmt.Errorf("failed to persist canceling upload state: %w", err)
 		}
+	}
+	return &sessionTyped, false, nil
+}
+
+func (m *manager) releaseCancelUploadSession(sessionID string) {
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	sessionRaw, ok := m.kv.Get(UploadSessionCachePrefix + sessionID)
+	if !ok {
+		return
+	}
+	sessionTyped, ok := sessionRaw.(fs.UploadSession)
+	if !ok || sessionTyped.Completed || !sessionTyped.Canceling {
+		return
+	}
+	sessionTyped.Canceling = false
+	ttl := max(1, int(time.Until(sessionTyped.Props.ExpireAt).Seconds()))
+	_ = m.kv.Set(UploadSessionCachePrefix+sessionID, sessionTyped, ttl)
+}
+
+func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string) error {
+	// Atomically claim Canceling under the per-session lock so cancellation
+	// cannot race an in-flight finalization or destroy a committed tombstone.
+	session, completed, err := m.claimCancelUploadSession(sessionID)
+	if err != nil {
+		return err
+	}
+	if completed {
+		return nil
 	}
 
 	var (
 		staleEntities []fs.Entity
 		indexDiff     *fs.IndexDiff
-		err           error
 	)
 
 	if !m.stateless {
 		staleEntities, indexDiff, err = m.fs.CancelUploadSession(ctx, path, sessionID, session)
 		if err != nil {
+			if session != nil {
+				m.releaseCancelUploadSession(sessionID)
+			}
 			return err
 		}
 
@@ -778,15 +860,18 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 		ctx = context.WithValue(ctx, cluster.SlaveNodeIDCtx{}, strconv.Itoa(session.Policy.NodeID))
 		d, err := m.GetStorageDriver(ctx, m.CastStoragePolicyOnSlave(ctx, session.Policy))
 		if err != nil {
+			m.releaseCancelUploadSession(sessionID)
 			return fmt.Errorf("failed to get storage driver: %w", err)
 		}
 
 		if m.stateless {
 			if _, err = d.Delete(ctx, session.Props.SavePath); err != nil {
+				m.releaseCancelUploadSession(sessionID)
 				return fmt.Errorf("failed to delete file: %w", err)
 			}
 		} else {
 			if err = d.CancelToken(ctx, session); err != nil {
+				m.releaseCancelUploadSession(sessionID)
 				return fmt.Errorf("failed to cancel upload session: %w", err)
 			}
 		}
@@ -797,8 +882,23 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 			}
 		}
 
+		mu := lockUploadSession(session.Props.UploadSessionID)
+		mu.Lock()
+		if raw, ok := m.kv.Get(UploadSessionCachePrefix + session.Props.UploadSessionID); ok {
+			if cur, ok := raw.(fs.UploadSession); ok {
+				if cur.Completed {
+					mu.Unlock()
+					return nil
+				}
+				if cur.Finalizing && !CanClaimUploadFinalization(&cur, time.Now()) {
+					mu.Unlock()
+					return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
+				}
+			}
+		}
 		m.kv.Delete(UploadSessionCachePrefix, session.Props.UploadSessionID)
 		releaseUploadSessionLock(session.Props.UploadSessionID)
+		mu.Unlock()
 	}
 
 	// Delete stale entities

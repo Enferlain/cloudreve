@@ -300,6 +300,9 @@ type (
 		FinalizingAt time.Time
 		// Completed is true once CompleteUpload has committed to the database.
 		Completed bool
+		// Canceling is true while CancelUploadSession is tearing down this
+		// session so concurrent chunk/range uploads cannot claim Finalizing.
+		Canceling bool
 	}
 
 	// UploadProps properties of an upload session/request.

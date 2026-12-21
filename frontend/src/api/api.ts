@@ -1091,6 +1091,7 @@ export function sendUploadChunk(
         {
           ...defaultOpts,
           bypassSnackbar: (_e) => true,
+          skipLockConflict: true,
         },
       ),
     );
@@ -1109,6 +1110,7 @@ export function sendDeleteUploadSession(req: DeleteUploadSessionService): ThunkR
         {
           ...defaultOpts,
           bypassSnackbar: (_e) => true,
+          skipLockConflict: true,
         },
       ),
     );

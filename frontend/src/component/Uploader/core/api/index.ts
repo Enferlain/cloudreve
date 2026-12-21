@@ -1,4 +1,4 @@
-import { CancelToken } from "axios";
+import { AxiosError, CancelToken, isCancel } from "axios";
 import {
   sendCreateUploadSession,
   sendDeleteUploadSession,
@@ -79,6 +79,9 @@ export async function localUploadChunk(
   } catch (e) {
     if (e instanceof AppError) {
       throw new LocalChunkUploadError(e.response, chunk.index);
+    }
+    if (e instanceof AxiosError && !isCancel(e)) {
+      throw new HTTPError(e, `/file/upload/${sessionID}/${chunk.index}`);
     }
 
     throw e;

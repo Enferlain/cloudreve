@@ -224,6 +224,15 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - **Frontend scale benchmark & TypeScript cleanup:** Stubbed `sha256File` and `store` in `frontend/src/component/Uploader/scale.test.ts` (keeping production `Base.run()` hashing intact); resolved all 20 remaining `tsc --noEmit` errors in `encrypt/blob.ts`, `Artplayer.tsx`, `VideoViewer.tsx`, `fileManagerSlice.ts`, and `useActionDisplayOpt.test.ts`.
 - **Tests:** Added `pkg/filemanager/manager/upload_lease_test.go`, `service/explorer/upload_retry_test.go`, `cmd/verify_hashes_test.go`, and reverification demotion + CAS assertions in `pkg/filemanager/workflows/reliability_pg_test.go`.
 
+### 19. Finalization Conflict (`40073`), Chunk Acknowledgement & Cancel Safety
+- **Frontend retry & acknowledgement (`frontend/src/component/Uploader/core/errors/index.ts`, `chunk.ts`, `base.ts`):**
+  - Exported `LOCK_CONFLICT_ERROR_CODE = 40073`, added it to `RETRY_CODE_LIST`, added `APIError.IsFinalizationConflict()` / `Code()`, set `skipLockConflict: true` on `sendUploadChunk`/`sendDeleteUploadSession` (`frontend/src/api/api.ts`), and wrapped non-canceled `AxiosError`s in `localUploadChunk` (`frontend/src/component/Uploader/core/api/index.ts`) into `HTTPError` so `40073` and lost responses preserve the upload session and resume context instead of auto-cancelling after `500ms`.
+  - Added `ChunkProgress.acknowledged?: boolean` set only after `uploadChunk` resolves (HTTP `200 OK`), serialized before `updateLocalCache()`; `uploadChunksWithDynamicPool` skips only server-acknowledged chunks (legacy sessions lacking `acknowledged` safely re-send), and `initBeforeUploadChunks` resets `loaded` on unacknowledged chunks so transferred socket bytes never skip completion.
+  - Distinguished `40073` finalization conflicts (`MAX_FINALIZATION_RETRIES = 10`, capped exponential backoff up to `15s`, cancellation-aware), normal transient errors / third-party chunk errors (`MAX_RETRIES = 3`), and permanent `APIError` integrity/validation errors (fail immediately without retrying).
+  - Flushed unacknowledged chunk state to resume cache on failure and guarded `Base.cancel()` against duplicate calls.
+- **Backend cancel safety (`pkg/filemanager/fs/fs.go`, `pkg/filemanager/manager/upload.go`):** Added `UploadSession.Canceling` and `claimCancelUploadSession` / `releaseCancelUploadSession` under `lockUploadSession(sessionID)` so `CancelUploadSession` atomically blocks concurrent `MarkChunkUploaded`/`MarkRangeUploaded` from claiming `Finalizing`, refuses cancellation with `CodeLockConflict` (`40073`) while an unexpired `Finalizing` lease is active, releases `Canceling` on teardown errors, and no-ops on `Completed: true` tombstones.
+- **Tests:** Added `frontend/src/component/Uploader/finalization.test.ts` (7 tests) and `service/explorer/upload_finalization_e2e_test.go` (slow finalization, duplicate chunk `40073`, active-finalization cancel `40073`, overwrite `v1`→`v2` safety, post-commit late cancel, lost-response retry, bytes, `mtime`, `hash_verified`, refcount, and quota).
+
 ## Rebase Notes
 
 When updating from `upstream/master`:

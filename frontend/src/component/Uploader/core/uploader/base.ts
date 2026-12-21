@@ -268,7 +268,7 @@ export default abstract class Base {
   }
 
   public cancel = async () => {
-    if (this.status === Status.finished) {
+    if (this.status === Status.finished || this.canceled) {
       return;
     }
 

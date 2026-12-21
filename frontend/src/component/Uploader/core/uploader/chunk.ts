@@ -1,4 +1,5 @@
 import { CanceledError } from "axios";
+import { APIError } from "../errors";
 import * as utils from "../utils";
 import Base from "./base";
 import { EncryptedBlob } from "./encrypt/blob";
@@ -7,6 +8,10 @@ export interface ChunkProgress {
   loaded: number;
   index: number;
   etag?: string;
+  // True only after the server returned HTTP 200 OK for this chunk.
+  // Transferred socket bytes (loaded) alone must never allow skipping a chunk
+  // on resume because finalization or DB commit may not have been confirmed.
+  acknowledged?: boolean;
 }
 
 export interface ChunkInfo {
@@ -18,6 +23,9 @@ export default abstract class Chunk extends Base {
   protected chunks: Blob[] = [];
   private readonly DEFAULT_CONCURRENCY = 1; // Default concurrent uploads
   private readonly MAX_RETRIES = 3;
+  private readonly MAX_FINALIZATION_RETRIES = 10;
+  protected retryBaseDelayMs = 1000;
+  protected finalizationRetryCapMs = 15000;
   private progressUpdateMutex = Promise.resolve(); // Ensure progress updates are serialized
 
   public upload = async () => {
@@ -31,16 +39,19 @@ export default abstract class Chunk extends Base {
   };
 
   private async uploadChunksWithDynamicPool() {
-    // Get chunks that need to be uploaded
+    // Only skip chunks that the server explicitly acknowledged. A chunk whose
+    // bytes reached the socket (prog.loaded === chunk.size) without an ACK
+    // (e.g. lost final response, 40073 finalization conflict, or 500) must be
+    // re-sent on resume so completion is never silently skipped.
     const chunksToUpload = this.chunks
       .map((chunk, index) => ({ chunk, index }))
       .filter(({ chunk, index }) => {
         const prog = this.task.chunkProgress[index];
-        return !prog || prog.loaded < chunk.size || chunk.size === 0;
+        return !prog || !prog.acknowledged || prog.loaded < chunk.size || chunk.size === 0;
       });
 
     if (chunksToUpload.length === 0) {
-      this.logger.info("All chunks already uploaded, skipping.");
+      this.logger.info("All chunks already acknowledged by server, skipping.");
       return;
     }
 
@@ -84,7 +95,7 @@ export default abstract class Chunk extends Base {
             firstError = error;
           }
 
-          // Cancel all remaining uploads
+          // Cancel all remaining sibling uploads
           this.cancelToken.cancel();
         });
     };
@@ -112,6 +123,26 @@ export default abstract class Chunk extends Base {
     this.logger.info("All chunks uploaded successfully.");
   }
 
+  private getRetryPolicy(error: unknown): { maxRetries: number; capMs: number } | null {
+    if (error instanceof APIError) {
+      if (error.IsFinalizationConflict()) {
+        return {
+          maxRetries: this.MAX_FINALIZATION_RETRIES,
+          capMs: this.finalizationRetryCapMs,
+        };
+      }
+      if (!error.Retryable()) {
+        // Permanent integrity, validation, quota, auth, or expired-session
+        // errors must fail immediately instead of retrying indefinitely.
+        return null;
+      }
+      return { maxRetries: this.MAX_RETRIES, capMs: this.finalizationRetryCapMs };
+    }
+    // Preserve automatic transient retries for third-party object-storage
+    // chunk errors and generic/network errors.
+    return { maxRetries: this.MAX_RETRIES, capMs: this.finalizationRetryCapMs };
+  }
+
   private async uploadChunkWithRetryAndCallback(
     chunkInfo: ChunkInfo,
     onComplete: () => void,
@@ -127,35 +158,55 @@ export default abstract class Chunk extends Base {
         chunkInfo.chunk = new Blob([await chunkInfo.chunk.bytes()]);
       }
       await this.uploadChunk(chunkInfo);
-      this.logger.info(`Chunk [${chunkInfo.index}] uploaded successfully.`);
-      onComplete(); // Call callback immediately after successful upload
+      // Record server acknowledgement only after uploadChunk resolves (HTTP 200),
+      // serialized before persisting the resume cache.
+      await this.markChunkAcknowledged(chunkInfo.index, chunkInfo.chunk.size);
+      this.logger.info(`Chunk [${chunkInfo.index}] acknowledged by server.`);
+      onComplete();
     } catch (error) {
       // Don't retry if upload was cancelled
-      if (this.cancelToken.token.reason) {
+      if (this.cancelToken.token.reason || error instanceof CanceledError) {
         throw error;
       }
 
-      if (retryCount < this.MAX_RETRIES) {
+      // A chunk request failed after socket bytes may already have been sent;
+      // ensure it stays unacknowledged in the persisted resume cache.
+      await this.markChunkUnacknowledged(chunkInfo.index);
+      this.updateLocalCache();
+
+      const policy = this.getRetryPolicy(error);
+      if (policy && retryCount < policy.maxRetries) {
         this.logger.warn(
-          `Chunk [${chunkInfo.index}] upload failed, retrying (${retryCount + 1}/${this.MAX_RETRIES}):`,
+          `Chunk [${chunkInfo.index}] upload failed, retrying (${retryCount + 1}/${policy.maxRetries}):`,
           error,
         );
 
-        // Wait with exponential backoff, but check for cancellation
-        const delay = Math.pow(2, retryCount) * 1000;
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(resolve, delay);
+        // Wait with capped exponential backoff, aborting promptly on cancellation.
+        const delay = Math.min(Math.pow(2, retryCount) * this.retryBaseDelayMs, policy.capMs);
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          }, delay);
 
-          // Cancel the timeout if upload is cancelled
           this.cancelToken.token.promise?.then(() => {
-            clearTimeout(timeout);
-            reject(new CanceledError("Upload cancelled during retry delay"));
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              reject(new CanceledError("Upload cancelled during retry delay"));
+            }
           });
         });
 
         await this.uploadChunkWithRetryAndCallback(chunkInfo, onComplete, retryCount + 1);
       } else {
-        this.logger.error(`Chunk [${chunkInfo.index}] upload failed after ${this.MAX_RETRIES} retries:`, error);
+        this.logger.error(
+          `Chunk [${chunkInfo.index}] upload failed permanently or exhausted retries (${retryCount}):`,
+          error,
+        );
         throw error;
       }
     }
@@ -173,11 +224,28 @@ export default abstract class Chunk extends Base {
         (_, index): ChunkProgress => ({
           loaded: 0,
           index,
+          acknowledged: false,
         }),
       );
       this.resumedBaselineBytes = 0;
     } else {
-      this.resumedBaselineBytes = Math.min(this.task.size, Math.max(0, utils.sumChunk(this.task.chunkProgress)));
+      // Reset progress on any chunk not explicitly acknowledged by the server
+      // so resume UI and skip logic reflect only server-confirmed chunks.
+      let ackBytes = 0;
+      this.task.chunkProgress = this.chunks.map((chunk, index): ChunkProgress => {
+        const prev = this.task.chunkProgress[index];
+        if (prev?.acknowledged && prev.loaded >= chunk.size && chunk.size > 0) {
+          ackBytes += chunk.size;
+          return { ...prev, index, loaded: chunk.size, acknowledged: true };
+        }
+        return {
+          index,
+          loaded: 0,
+          etag: prev?.acknowledged ? prev.etag : undefined,
+          acknowledged: false,
+        };
+      });
+      this.resumedBaselineBytes = Math.min(this.task.size, Math.max(0, ackBytes));
     }
 
     this.notifyResumeProgress();
@@ -194,6 +262,25 @@ export default abstract class Chunk extends Base {
       }
       this.notifyResumeProgress();
     });
+  }
+
+  private markChunkAcknowledged(index: number, size: number): Promise<void> {
+    this.progressUpdateMutex = this.progressUpdateMutex.then(async () => {
+      this.task.chunkProgress[index].loaded = size;
+      this.task.chunkProgress[index].acknowledged = true;
+      this.notifyResumeProgress();
+    });
+    return this.progressUpdateMutex;
+  }
+
+  private markChunkUnacknowledged(index: number): Promise<void> {
+    this.progressUpdateMutex = this.progressUpdateMutex.then(async () => {
+      if (this.task.chunkProgress[index] && !this.task.chunkProgress[index].acknowledged) {
+        this.task.chunkProgress[index].loaded = 0;
+        this.notifyResumeProgress();
+      }
+    });
+    return this.progressUpdateMutex;
   }
 
   private notifyResumeProgress() {

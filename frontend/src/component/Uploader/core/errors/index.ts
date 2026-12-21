@@ -44,7 +44,8 @@ const RETRY_ERROR_LIST = [
   UploaderErrorName.FailedTransformResponse,
 ];
 
-const RETRY_CODE_LIST = [-1];
+export const LOCK_CONFLICT_ERROR_CODE = 40073;
+const RETRY_CODE_LIST = [-1, LOCK_CONFLICT_ERROR_CODE];
 const CONFLICT_ERROR_CODE = 40004;
 
 export class UploaderError implements Error {
@@ -141,6 +142,14 @@ export class APIError extends UploaderError {
 
   public IsConflictError(): boolean {
     return this.response.code == CONFLICT_ERROR_CODE;
+  }
+
+  public IsFinalizationConflict(): boolean {
+    return this.response.code == LOCK_CONFLICT_ERROR_CODE;
+  }
+
+  public Code(): number {
+    return this.response.code;
   }
 }
 
