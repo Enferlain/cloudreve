@@ -532,8 +532,14 @@ func handleRangedPut(ctx context.Context, c *gin.Context, user *ent.User, m mana
 			_ = kv.Delete("", mapKey)
 			return http.StatusConflict, errors.New("upload session expired")
 		}
-		if fresh, ok := raw.(fs.UploadSession); ok && fresh.Finalizing && !fresh.Completed {
-			return http.StatusConflict, errors.New("upload finalization already in progress")
+		if fresh, ok := raw.(fs.UploadSession); ok {
+			if fresh.Completed {
+				_ = kv.Delete("", mapKey)
+				return http.StatusCreated, nil
+			}
+			if fresh.Finalizing {
+				return http.StatusConflict, errors.New("upload finalization already in progress")
+			}
 		}
 		return http.StatusCreated, nil
 	}

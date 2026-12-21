@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -72,9 +73,15 @@ var uploadSessionLocks sync.Map // map[string]*sync.Mutex
 // uploadFinalizationLease bounds how long a single worker may hold the
 // Finalizing claim before another retry may safely reclaim CompleteUpload
 // (for example after a crash or server restart that persisted Finalizing=true).
-var uploadFinalizationLease = 2 * time.Minute
+var (
+	uploadFinalizationLease             = 2 * time.Minute
+	uploadFinalizationHeartbeatInterval = 40 * time.Second
+	uploadCompletedTombstoneTTL         = 5 * time.Minute
+)
 
-func canClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
+// CanClaimUploadFinalization reports whether a caller may safely claim or
+// reclaim the Finalizing lease for s at time now.
+func CanClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
 	if !s.Finalizing {
 		return true
 	}
@@ -82,6 +89,10 @@ func canClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
 		return true
 	}
 	return now.Sub(s.FinalizingAt) >= uploadFinalizationLease
+}
+
+func canClaimUploadFinalization(s *fs.UploadSession, now time.Time) bool {
+	return CanClaimUploadFinalization(s, now)
 }
 
 func lockUploadSession(sessionID string) *sync.Mutex {
@@ -531,6 +542,117 @@ func (m *manager) releaseUploadFinalization(session *fs.UploadSession) {
 	_ = m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl)
 }
 
+func (m *manager) renewUploadFinalization(session *fs.UploadSession) bool {
+	if session == nil || session.Props == nil || m.kv == nil {
+		return false
+	}
+	sessionID := session.Props.UploadSessionID
+	if sessionID == "" {
+		return false
+	}
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	raw, ok := m.kv.Get(UploadSessionCachePrefix + sessionID)
+	if !ok {
+		return false
+	}
+	fresh, ok := raw.(fs.UploadSession)
+	if !ok || fresh.Completed || !fresh.Finalizing {
+		return false
+	}
+	if !session.FinalizingAt.IsZero() && !fresh.FinalizingAt.Equal(session.FinalizingAt) {
+		return false
+	}
+	now := time.Now()
+	if !now.After(fresh.FinalizingAt) {
+		now = fresh.FinalizingAt.Add(time.Nanosecond)
+	}
+	fresh.FinalizingAt = now
+	ttl := max(1, int(time.Until(fresh.Props.ExpireAt).Seconds()))
+	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, fresh, ttl); err != nil {
+		return false
+	}
+	session.FinalizingAt = now
+	return true
+}
+
+func (m *manager) ownsUploadFinalizationLease(session *fs.UploadSession) (owns bool, alreadyCompleted bool) {
+	if session == nil || session.Props == nil || m.kv == nil || !session.Finalizing || session.FinalizingAt.IsZero() {
+		return true, false
+	}
+	sessionID := session.Props.UploadSessionID
+	if sessionID == "" {
+		return true, false
+	}
+	mu := lockUploadSession(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	raw, ok := m.kv.Get(UploadSessionCachePrefix + sessionID)
+	if !ok {
+		return false, false
+	}
+	fresh, ok := raw.(fs.UploadSession)
+	if !ok {
+		return false, false
+	}
+	if fresh.Completed {
+		return false, true
+	}
+	if !fresh.Finalizing {
+		return false, false
+	}
+	return fresh.FinalizingAt.Equal(session.FinalizingAt), false
+}
+
+func (m *manager) startUploadFinalizationHeartbeat(ctx context.Context, session *fs.UploadSession) func() {
+	if session == nil || session.Props == nil || m.kv == nil || !session.Finalizing || session.FinalizingAt.IsZero() {
+		return func() {}
+	}
+	interval := uploadFinalizationHeartbeatInterval
+	if interval <= 0 {
+		return func() {}
+	}
+	// Snapshot the lease token for the heartbeat goroutine without racing the
+	// caller's struct reads/writes; synchronize FinalizingAt updates via a mutex.
+	var (
+		hbMu     sync.Mutex
+		hbSess   = *session
+		done     = make(chan struct{})
+		finished sync.WaitGroup
+	)
+	finished.Add(1)
+	go func() {
+		defer finished.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				hbMu.Lock()
+				ok := m.renewUploadFinalization(&hbSess)
+				hbMu.Unlock()
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		finished.Wait()
+		hbMu.Lock()
+		session.FinalizingAt = hbSess.FinalizingAt
+		hbMu.Unlock()
+	}
+}
+
 func (m *manager) markUploadCompleted(session *fs.UploadSession) {
 	if session == nil || session.Props == nil || m.kv == nil {
 		return
@@ -543,8 +665,36 @@ func (m *manager) markUploadCompleted(session *fs.UploadSession) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	_ = m.kv.Delete(UploadSessionCachePrefix, sessionID)
+	// Retain a compact Completed tombstone briefly so retries arriving after a
+	// lost HTTP response can confirm the committed upload instead of returning
+	// CodeUploadSessionExpired.
+	tombstone := *session
+	tombstone.Completed = true
+	tombstone.Finalizing = false
+	tombstone.FinalizingAt = time.Time{}
+	tombstone.ChunksReceived = nil
+	tombstone.RangesReceived = nil
+	ttl := max(1, int(uploadCompletedTombstoneTTL.Seconds()))
+	if err := m.kv.Set(UploadSessionCachePrefix+sessionID, tombstone, ttl); err != nil {
+		_ = m.kv.Delete(UploadSessionCachePrefix, sessionID)
+	}
 	releaseUploadSessionLock(sessionID)
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+var openForHashVerify = func(ctx context.Context, d driver.Handler, path string) (*os.File, error) {
+	return d.Open(ctx, path)
 }
 
 // verifyLocalEntityHash computes SHA-256 of the stored physical file on local
@@ -564,14 +714,14 @@ func (m *manager) verifyLocalEntityHash(ctx context.Context, d driver.Handler, s
 	if session.Props.SavePath == "" {
 		return serializer.NewError(serializer.CodeInternalSetting, "Missing stored path for hash verification", nil)
 	}
-	f, err := d.Open(ctx, session.Props.SavePath)
+	f, err := openForHashVerify(ctx, d, session.Props.SavePath)
 	if err != nil {
 		return serializer.NewError(serializer.CodeIOFailed, "Failed to open uploaded file for hash verification", err)
 	}
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, ctxReader{ctx: ctx, r: f}); err != nil {
 		return serializer.NewError(serializer.CodeIOFailed, "Failed to read uploaded file for hash verification", err)
 	}
 	actual := hex.EncodeToString(h.Sum(nil))
@@ -656,20 +806,43 @@ func (m *manager) CancelUploadSession(ctx context.Context, path *fs.URI, session
 }
 
 func (m *manager) CompleteUpload(ctx context.Context, session *fs.UploadSession) (fs.File, error) {
+	stopHB := m.startUploadFinalizationHeartbeat(ctx, session)
+	hbStopped := false
+	stopHeartbeat := func() {
+		if !hbStopped {
+			hbStopped = true
+			stopHB()
+		}
+	}
+	defer stopHeartbeat()
+
 	d, err := m.GetStorageDriver(ctx, m.CastStoragePolicyOnSlave(ctx, session.Policy))
 	if err != nil {
+		stopHeartbeat()
 		m.releaseUploadFinalization(session)
 		return nil, err
 	}
 
 	if err := d.CompleteUpload(ctx, session); err != nil {
+		stopHeartbeat()
 		m.releaseUploadFinalization(session)
 		return nil, err
 	}
 
 	if err := m.verifyLocalEntityHash(ctx, d, session); err != nil {
+		stopHeartbeat()
 		m.releaseUploadFinalization(session)
 		return nil, err
+	}
+
+	// Ensure our heartbeat still owns the finalization lease before entering
+	// the DB commit transaction; if a prolonged pause lost the lease to a
+	// retrying worker, abort cleanly rather than racing CompleteUpload.
+	// If another call already committed (Completed tombstone), proceed into
+	// idempotent fs.CompleteUpload instead of returning ErrLockConflict.
+	stopHeartbeat()
+	if owns, alreadyCompleted := m.ownsUploadFinalizationLease(session); !owns && !alreadyCompleted {
+		return nil, fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization lease lost to another worker"))
 	}
 
 	var (

@@ -12,6 +12,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cluster"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
@@ -138,6 +139,36 @@ func (service *UploadService) LocalUpload(c *gin.Context) error {
 		return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
 	}
 
+	// Retry after a committed upload whose HTTP response was lost: verify the
+	// file/entity is truly committed in DB and return success without touching
+	// the committed blob on disk.
+	if uploadSession.Completed {
+		if uploadSession.Props == nil || uploadSession.Props.Uri == nil {
+			return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
+		}
+		file, err := m.Get(c, uploadSession.Props.Uri, dbfs.WithFileEntities())
+		if err != nil {
+			return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
+		}
+		entityType := types.EntityTypeVersion
+		if uploadSession.Props.EntityType != nil {
+			entityType = *uploadSession.Props.EntityType
+		}
+		for _, e := range file.Entities() {
+			if e.ID() == uploadSession.EntityID && e.UploadSessionID() == nil &&
+				(entityType != types.EntityTypeVersion || file.PrimaryEntityID() == e.ID()) {
+				return nil
+			}
+		}
+		return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
+	}
+
+	// Never overwrite/truncate bytes on disk while another worker holds an
+	// unexpired finalization lease (e.g. during SHA-256 verification).
+	if uploadSession.Finalizing && !manager.CanClaimUploadFinalization(&uploadSession, time.Now()) {
+		return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
+	}
+
 	// Confirm upload session and chunk index
 	placeholder, err := m.ConfirmUploadSession(c, &uploadSession, service.Index)
 	if err != nil {
@@ -244,8 +275,13 @@ func processChunkUpload(c *gin.Context, m manager.FileManager, session *fs.Uploa
 		if !ok {
 			return serializer.NewError(serializer.CodeUploadSessionExpired, "", nil)
 		}
-		if fresh, ok := raw.(fs.UploadSession); ok && fresh.Finalizing && !fresh.Completed {
-			return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
+		if fresh, ok := raw.(fs.UploadSession); ok {
+			if fresh.Completed {
+				return nil
+			}
+			if fresh.Finalizing {
+				return fs.ErrLockConflict.WithError(fmt.Errorf("upload finalization already in progress"))
+			}
 		}
 	}
 	if allReceived {

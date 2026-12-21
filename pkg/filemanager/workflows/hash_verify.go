@@ -55,8 +55,11 @@ type (
 		BatchSize int `json:"batch_size,omitempty"`
 		// PauseSeconds sleeps between slices via ResumeAfter to avoid I/O spikes.
 		PauseSeconds int `json:"pause_seconds,omitempty"`
+		// PauseMS optionally overrides PauseSeconds with millisecond precision (used by CLI).
+		PauseMS int `json:"pause_ms,omitempty"`
 		// MarkVerified enables setting EntityProps.HashVerified=true on exact
-		// SHA-256 + size matches. False runs in dry-run report-only mode.
+		// SHA-256 + size matches, and demoting HashVerified=false on reverification
+		// mismatches. False runs in dry-run report-only mode.
 		MarkVerified bool `json:"mark_verified,omitempty"`
 		// Reverify also checks entities already marked HashVerified=true.
 		Reverify bool `json:"reverify,omitempty"`
@@ -65,6 +68,8 @@ type (
 		Skipped       int                  `json:"skipped"`
 		Verified      int                  `json:"verified"`
 		WouldVerify   int                  `json:"would_verify"`
+		DemotedCount  int                  `json:"demoted_count"`
+		WouldDemote   int                  `json:"would_demote"`
 		MismatchCount int                  `json:"mismatch_count"`
 		ErrorCount    int                  `json:"error_count"`
 		Mismatches    []EntityHashMismatch `json:"mismatches,omitempty"`
@@ -284,7 +289,41 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 		atomic.AddInt64(&m.progress[ProgressTypeHashVerify].Current, 1)
 
 		expectedHash := strings.ToLower(e.Hash)
-		if actualSize != e.Size {
+		wasVerified := e.Props != nil && e.Props.HashVerified
+		if actualSize != e.Size || actualHash != expectedHash {
+			reason := "hash_mismatch"
+			if actualSize != e.Size {
+				reason = "size_mismatch"
+			}
+			// If a previously verified entity fails reverification, demote it
+			// from dedup eligibility in non-dry-run mode while strictly
+			// preserving its bytes and historical hash.
+			if wasVerified {
+				if m.state.MarkVerified {
+					updated, uerr := updateEntityHashVerifiedCAS(ctx, dep, e, false)
+					if uerr != nil {
+						m.recordIssue(EntityHashMismatch{
+							EntityID:     e.ID,
+							PolicyID:     policy.ID,
+							Source:       e.Source,
+							ExpectedHash: expectedHash,
+							ActualHash:   actualHash,
+							ExpectedSize: e.Size,
+							ActualSize:   actualSize,
+							Reason:       fmt.Sprintf("%s (failed to demote hash_verified: %v)", reason, uerr),
+						}, true)
+						continue
+					}
+					if updated {
+						m.state.DemotedCount++
+						reason += " (demoted)"
+					} else {
+						reason += " (concurrent_change)"
+					}
+				} else {
+					m.state.WouldDemote++
+				}
+			}
 			m.recordIssue(EntityHashMismatch{
 				EntityID:     e.ID,
 				PolicyID:     policy.ID,
@@ -293,33 +332,15 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 				ActualHash:   actualHash,
 				ExpectedSize: e.Size,
 				ActualSize:   actualSize,
-				Reason:       "size_mismatch",
-			}, true)
-			continue
-		}
-		if actualHash != expectedHash {
-			m.recordIssue(EntityHashMismatch{
-				EntityID:     e.ID,
-				PolicyID:     policy.ID,
-				Source:       e.Source,
-				ExpectedHash: expectedHash,
-				ActualHash:   actualHash,
-				ExpectedSize: e.Size,
-				ActualSize:   actualSize,
-				Reason:       "hash_mismatch",
+				Reason:       reason,
 			}, true)
 			continue
 		}
 
 		if m.state.MarkVerified {
-			props := types.EntityProps{}
-			if e.Props != nil {
-				props = *e.Props
-			}
-			if !props.HashVerified {
-				props.HashVerified = true
-				e.Props = &props
-				if err := dep.FileClient().UpdateEntityProps(ctx, e); err != nil {
+			if !wasVerified {
+				updated, err := updateEntityHashVerifiedCAS(ctx, dep, e, true)
+				if err != nil {
 					m.recordIssue(EntityHashMismatch{
 						EntityID:     e.ID,
 						PolicyID:     policy.ID,
@@ -332,6 +353,19 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 					}, false)
 					continue
 				}
+				if !updated {
+					m.recordIssue(EntityHashMismatch{
+						EntityID:     e.ID,
+						PolicyID:     policy.ID,
+						Source:       e.Source,
+						ExpectedHash: expectedHash,
+						ActualHash:   actualHash,
+						ExpectedSize: e.Size,
+						ActualSize:   actualSize,
+						Reason:       "concurrent_change",
+					}, false)
+					continue
+				}
 			}
 			m.state.Verified++
 		} else {
@@ -341,10 +375,43 @@ func (m *EntityHashVerifyTask) runBatch(ctx context.Context, dep dependency.Dep)
 
 	if len(entities) == m.state.BatchSize {
 		pause := time.Duration(max(m.state.PauseSeconds, 0)) * time.Second
+		if m.state.PauseMS > 0 {
+			pause = time.Duration(m.state.PauseMS) * time.Millisecond
+		}
 		m.ResumeAfter(pause)
 		return task.StatusSuspending, nil
 	}
 	return task.StatusCompleted, nil
+}
+
+// updateEntityHashVerifiedCAS updates EntityProps.HashVerified only if the row
+// still matches the exact snapshot (hash, size, source, policy, completed)
+// that was streamed and hashed, preventing stale updates after concurrent edits.
+func updateEntityHashVerifiedCAS(ctx context.Context, dep dependency.Dep, e *ent.Entity, verified bool) (bool, error) {
+	props := types.EntityProps{}
+	if e.Props != nil {
+		props = *e.Props
+	}
+	props.HashVerified = verified
+	n, err := dep.DBClient().Entity.Update().
+		Where(
+			entity.ID(e.ID),
+			entity.Hash(e.Hash),
+			entity.Size(e.Size),
+			entity.Source(e.Source),
+			entity.StoragePolicyEntities(e.StoragePolicyEntities),
+			entity.UploadSessionIDIsNil(),
+		).
+		SetProps(&props).
+		Save(ctx)
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		e.Props = &props
+		return true, nil
+	}
+	return false, nil
 }
 
 func (m *EntityHashVerifyTask) recordIssue(issue EntityHashMismatch, isMismatch bool) {
@@ -399,6 +466,8 @@ func (m *EntityHashVerifyTask) Summarize(hasher hashid.Encoder) *queue.Summary {
 			"skipped":        m.state.Skipped,
 			"verified":       m.state.Verified,
 			"would_verify":   m.state.WouldVerify,
+			"demoted_count":  m.state.DemotedCount,
+			"would_demote":   m.state.WouldDemote,
 			"mismatch_count": m.state.MismatchCount,
 			"error_count":    m.state.ErrorCount,
 			"truncated":      m.state.Truncated,
