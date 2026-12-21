@@ -223,49 +223,56 @@ export function getDirectoryUploadDst(dst: string, file: File & { fsPath?: strin
     .toString();
 }
 
-// Wrap readEntries in a promise to make working with readEntries easier
+// Wrap readEntries in a promise so errors propagate instead of silently
+// truncating directory traversal.
 async function readEntriesPromise(directoryReader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
-  try {
-    return await new Promise((resolve, reject) => {
-      directoryReader.readEntries(resolve, reject);
-    });
-  } catch (err) {
-    console.log(err);
-    return [];
-  }
+  return await new Promise((resolve, reject) => {
+    directoryReader.readEntries(resolve, reject);
+  });
 }
 
-async function readFilePromise(fileReader: FileSystemFileEntry, path: string): Promise<File | undefined> {
-  try {
-    return await new Promise((resolve) => {
-      fileReader.file(
-        (file: File) => {
-          (file as File & { fsPath?: string }).fsPath = path;
-          resolve(file);
-        },
-        (err) => {
-          console.log(err);
-          resolve(undefined);
-        },
-      );
-    });
-  } catch (err) {
-    console.log(err);
-  }
+async function readFilePromise(fileReader: FileSystemFileEntry, path: string): Promise<File> {
+  return await new Promise((resolve, reject) => {
+    fileReader.file(
+      (file: File) => {
+        (file as File & { fsPath?: string }).fsPath = path;
+        resolve(file);
+      },
+      (err) => reject(err ?? new Error(`Failed to read file: ${path}`)),
+    );
+  });
 }
 
-// Get all the entries (files or sub-directories) in a directory by calling readEntries until it returns empty array
-async function readAllDirectoryEntries(directoryReader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+// Get all the entries (files or sub-directories) in a directory by calling readEntries until it returns empty array.
+// Any read error is returned alongside entries already discovered so callers never silently drop content.
+async function readAllDirectoryEntries(
+  directoryReader: FileSystemDirectoryReader,
+): Promise<{ entries: FileSystemEntry[]; error?: unknown }> {
   const entries: FileSystemEntry[] = [];
-  let readEntries = await readEntriesPromise(directoryReader);
-  while (readEntries.length > 0) {
-    entries.push(...readEntries);
-    readEntries = await readEntriesPromise(directoryReader);
+  try {
+    let readEntries = await readEntriesPromise(directoryReader);
+    while (readEntries.length > 0) {
+      entries.push(...readEntries);
+      readEntries = await readEntriesPromise(directoryReader);
+    }
+    return { entries };
+  } catch (error) {
+    return { entries, error };
   }
-  return entries;
 }
 
 export type EnumerationProgressCallback = (discoveredFiles: number, discoveredBytes: number) => void;
+
+export interface EnumerationError {
+  path: string;
+  error: string;
+}
+
+export interface DirectoryEnumerationResult {
+  files: File[];
+  emptyDirs: string[];
+  errors: EnumerationError[];
+}
 
 const ENUM_FILE_BATCH_SIZE = 32;
 const ENUM_QUEUE_COMPACT_THRESHOLD = 4096;
@@ -275,14 +282,20 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-// Drop handler function to get all files. Uses an index-based FIFO queue
-// (avoiding O(n^2) Array.shift on 90k–300k entries), bounded concurrent file
-// resolution, periodic event-loop yields, and throttled progress callbacks.
-export async function getAllFileEntries(
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+// Drop handler function returning discovered files, empty directories, and any
+// enumeration errors so callers never silently omit unreadable items or empty
+// folders.
+export async function getAllFileEntriesDetailed(
   dataTransferItemList: DataTransferItemList,
   onProgress?: EnumerationProgressCallback,
-): Promise<File[]> {
+): Promise<DirectoryEnumerationResult> {
   const fileEntries: File[] = [];
+  const emptyDirs: string[] = [];
+  const errors: EnumerationError[] = [];
   let totalBytes = 0;
   let lastReport = Date.now();
   let lastYield = lastReport;
@@ -310,6 +323,8 @@ export async function getAllFileEntries(
       if (file) {
         fileEntries.push(file);
         totalBytes += file.size > 0 ? file.size : 0;
+      } else {
+        errors.push({ path: `<item ${i}>`, error: "Unable to read dropped item" });
       }
       continue;
     }
@@ -324,12 +339,15 @@ export async function getAllFileEntries(
       return;
     }
     const batch = fileBatch.splice(0, fileBatch.length);
-    const resolved = await Promise.all(batch.map((entry) => readFilePromise(entry, entry.fullPath)));
+    const resolved = await Promise.allSettled(batch.map((entry) => readFilePromise(entry, entry.fullPath)));
     for (let i = 0; i < resolved.length; i++) {
-      const f = resolved[i];
-      if (f) {
+      const item = resolved[i];
+      if (item.status === "fulfilled") {
+        const f = item.value;
         fileEntries.push(f);
         totalBytes += f.size > 0 ? f.size : 0;
+      } else {
+        errors.push({ path: batch[i].fullPath || batch[i].name, error: errMessage(item.reason) });
       }
     }
     report();
@@ -351,9 +369,16 @@ export async function getAllFileEntries(
       }
     } else if (entry.isDirectory) {
       const reader = (entry as FileSystemDirectoryEntry).createReader();
-      const entries: FileSystemEntry[] = await readAllDirectoryEntries(reader);
-      for (let i = 0; i < entries.length; i++) {
-        queue.push(entries[i]);
+      const { entries, error } = await readAllDirectoryEntries(reader);
+      if (error !== undefined) {
+        errors.push({ path: entry.fullPath || entry.name, error: errMessage(error) });
+      }
+      if (entries.length === 0 && error === undefined) {
+        emptyDirs.push(entry.fullPath || entry.name);
+      } else {
+        for (let i = 0; i < entries.length; i++) {
+          queue.push(entries[i]);
+        }
       }
       report();
     }
@@ -368,7 +393,15 @@ export async function getAllFileEntries(
 
   await flushFileBatch();
   report(true);
-  return fileEntries;
+  return { files: fileEntries, emptyDirs, errors };
+}
+
+export async function getAllFileEntries(
+  dataTransferItemList: DataTransferItemList,
+  onProgress?: EnumerationProgressCallback,
+): Promise<File[]> {
+  const result = await getAllFileEntriesDetailed(dataTransferItemList, onProgress);
+  return result.files;
 }
 
 export function isFileDrop(e: DragEvent): boolean {

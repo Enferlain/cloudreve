@@ -686,6 +686,29 @@ export function moveFiles(index: number, src: FileResponse[], dst: string, isCop
     const moveLabel = isCopy ? "application:modals.processingCopying" : "application:modals.processingMoving";
 
     let success = true;
+    let moved = src;
+    let failedCount = 0;
+    let skippedCount = 0;
+    const applyAggregated = (e: unknown) => {
+      if (!(e instanceof AppError) || !e.aggregatedError) {
+        return false;
+      }
+      const errMap = e.aggregatedError;
+      moved = src.filter((f) => !errMap[f.path]);
+      for (const f of src) {
+        const entry = errMap[f.path];
+        if (!entry) {
+          continue;
+        }
+        if (entry.code === Code.ObjectExist) {
+          skippedCount++;
+        } else {
+          failedCount++;
+        }
+      }
+      return true;
+    };
+
     try {
       await longRunningTaskWithSnackbar(dispatch(sendMoveFile(moveReq())), moveLabel);
     } catch (e) {
@@ -712,17 +735,21 @@ export function moveFiles(index: number, src: FileResponse[], dst: string, isCop
           try {
             await longRunningTaskWithSnackbar(dispatch(sendMoveFile(moveReq(onConflict))), moveLabel);
             success = true;
-          } catch {
-            // Retried operation failed; error snackbar already shown.
+          } catch (retryErr) {
+            applyAggregated(retryErr);
           }
         }
+      } else {
+        applyAggregated(e);
       }
     }
 
     if (isCopy) {
-      if (dst == getState().fileManager[index].path) dispatch(refreshFileList(index));
-    } else if (success) {
-      dispatch(processFileListDiff(index, src));
+      if ((success || (failedCount + skippedCount > 0 && moved.length > 0)) && dst == getState().fileManager[index].path) {
+        dispatch(refreshFileList(index));
+      }
+    } else if (success || (failedCount + skippedCount > 0 && moved.length > 0)) {
+      dispatch(processFileListDiff(index, moved));
     }
 
     if (success) {
@@ -731,6 +758,12 @@ export function moveFiles(index: number, src: FileResponse[], dst: string, isCop
           num: src.length,
         }),
         variant: "success",
+        action: ViewDstAction(dst),
+      });
+    } else if (failedCount + skippedCount > 0 && moved.length > 0) {
+      enqueueSnackbar({
+        message: `Completed ${moved.length} of ${src.length} (${skippedCount} skipped, ${failedCount} failed)`,
+        variant: "warning",
         action: ViewDstAction(dst),
       });
     }
@@ -742,25 +775,35 @@ export function restoreFile(index: number, src: FileResponse[]): AppThunk {
     dispatch(closeContextMenu({ index, value: undefined }));
 
     let success = true;
+    let restored = src;
+    let failedCount = 0;
     try {
       await longRunningTaskWithSnackbar(
         dispatch(sendRestoreFile({ uris: src.map((f) => f.path) })),
         "application:modals.processingRestoring",
       );
-    } catch {
+    } catch (e) {
       success = false;
+      if (e instanceof AppError && e.aggregatedError) {
+        const errMap = e.aggregatedError;
+        restored = src.filter((f) => !errMap[f.path]);
+        failedCount = src.length - restored.length;
+      }
     }
 
     if (success) {
       dispatch(processFileListDiff(index, src));
-    }
-
-    if (success) {
       enqueueSnackbar({
         message: i18next.t("application:modals.fileRestored", {
           num: src.length,
         }),
         variant: "success",
+      });
+    } else if (failedCount > 0 && restored.length > 0) {
+      dispatch(processFileListDiff(index, restored));
+      enqueueSnackbar({
+        message: `Restored ${restored.length} of ${src.length} (${failedCount} failed)`,
+        variant: "warning",
       });
     }
   };

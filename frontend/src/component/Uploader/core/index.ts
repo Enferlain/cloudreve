@@ -1,5 +1,6 @@
 import { PolicyType, StoragePolicy } from "../../../api/explorer.ts";
-import { defaultPath } from "../../../util/uri.ts";
+import { sendCreateFile } from "../../../api/api.ts";
+import CrUri, { defaultPath } from "../../../util/uri.ts";
 import { UnknownPolicyError, UploaderError, UploaderErrorName } from "./errors";
 import Logger, { LogLevel } from "./logger";
 import { Task, TaskType } from "./types";
@@ -17,11 +18,12 @@ import S3 from "./uploader/s3";
 import Upyun from "./uploader/upyun";
 import {
   cleanupResumeCtx,
-  getAllFileEntries,
+  getAllFileEntriesDetailed,
   getDirectoryUploadDst,
   getFileInput,
   isFileDrop,
   listResumeCtx,
+  trimPrefix,
 } from "./utils";
 import { Pool } from "./utils/pool";
 import { SelectType } from "./selectType.ts";
@@ -296,14 +298,43 @@ export default class UploadManager {
       }
       this.o.onEnumerationProgress?.({ active: true, files: 0, bytes: 0 });
       try {
-        const items = await getAllFileEntries(e.dataTransfer!.items, (files, bytes) => {
+        const result = await getAllFileEntriesDetailed(e.dataTransfer!.items, (files, bytes) => {
           this.o.onEnumerationProgress?.({ active: true, files, bytes });
         });
-        if (items.length === 0) {
+        const errors = [...result.errors];
+
+        if (result.emptyDirs.length > 0) {
+          const { store } = await import("../../../redux/store.ts");
+          for (const rel of result.emptyDirs) {
+            const cleanRel = trimPrefix(rel, "/");
+            if (!cleanRel) {
+              continue;
+            }
+            const dirUri = new CrUri(this.currentPath).join(...cleanRel.split("/")).toString();
+            try {
+              await store.dispatch(sendCreateFile({ uri: dirUri, type: "folder" }));
+            } catch (err) {
+              errors.push({ path: rel, error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+        }
+
+        if (errors.length > 0) {
+          const sample = errors
+            .slice(0, 3)
+            .map((x) => `${x.path}: ${x.error}`)
+            .join("; ");
+          this.o.onToast(
+            result.files.length > 0 ? "warning" : "error",
+            `Incomplete folder upload: ${errors.length} item(s) could not be read or created (${sample})`,
+          );
+        }
+
+        if (result.files.length === 0) {
           return;
         }
         const uploaders = await new Promise<Base[]>((resolve, reject) =>
-          this.addFiles(items, this.currentPath as string, resolve, reject),
+          this.addFiles(result.files, this.currentPath as string, resolve, reject),
         );
         this.o.onProactiveFileAdded?.(uploaders);
       } finally {
