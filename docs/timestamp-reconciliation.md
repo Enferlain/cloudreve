@@ -1,23 +1,43 @@
-# Timestamp Semantics & Dry-Run Reconciliation
+# Timestamp Semantics, Client Capabilities & Dry-Run Reconciliation
 
-## Timestamp Semantics
+## Filesystem Timestamp Semantics
 
-This fork separates logical file modification timestamps from physical entity lifecycle bookkeeping without adding breaking schema migrations:
+Following Windows and Linux filesystem conventions, this fork separates five distinct timestamp concepts:
 
-| Field | Meaning | Preserved Across |
+| Concept | Storage | Semantics & Invariants |
 | --- | --- | --- |
-| `files.updated_at` | Logical file's modification timestamp (initialized from client `last_modified` when supplied, otherwise server `time.Now()`). Used by Explorer sorting/filtering, WebDAV `DAV:getlastmodified`, master & slave ZIP archives, parallel DEFLATE ZIP archives, viewer metadata, and desktop sync. | Rapid/deduplicated uploads, `Copy`, `Move` (`SetParent`), `Rename`, Trash (`SoftDelete`), `Restore`, media-metadata extraction, and FTS indexing. Intentionally updated by explicit content replacement (`UpgradePlaceholder`), version switch (`VersionControl`), and upstream user-metadata edits (`tag:*`, `props:*`, `customize:*`, tested by `pkg/filemanager/manager/metadata_test.go`). |
-| `files.created_at` | Immutable server record creation timestamp (`Default(time.Now)`). **Not** source filesystem birth/creation time (`btime`/`crtime`). | Always immutable. |
-| `entities.updated_at` | Physical blob/version timestamp. Never used as a substitute for logical file timestamps in archive workflows. | Rapid/deduplicated uploads, `Copy`, `Delete`, `DeleteNodes`, `UnlinkEntity`, `RemoveStaleEntities`, `RelocateEntity`, `UpdateEntityProps`, `CreateEntity` edge attachment, `masterkey` rotation, and migrator refcount bumps. |
-| `entities.created_at` | Immutable server entity record creation timestamp. | Always immutable. |
-| `metadata` (`music:*`, `exif:*`, etc.) | Independent per-file extracted or user-assigned metadata keyed uniquely on `(file_id, name)`. | Never shared across files linked to the same physical entity; rapid uploads persist caller-supplied `req.Props.Metadata` identically to normal uploads. |
+| **Content modification time (`mtime`)** | `files.updated_at` | Logical file's source modification timestamp, independent per logical file even when sharing a physical entity. Preserved across **all** non-content operations: rapid/deduplicated uploads, `Copy`, `Move`, `Rename`, Trash (`SoftDelete`), `Restore`, permissions/ACL edits, tags (`tag:*`), custom properties (`props:*`), colors, icons, customization (`customize:*`), media-metadata extraction, thumbnail generation, reference-count changes, storage relocation, and DB bookkeeping. Only actual content replacement, version restoration (which restores the **selected logical version's** recorded `mtime`), or an explicit user-requested timestamp edit may alter it. |
+| **Creation / birth time (`btime` / `crtime`)** | `files.props.source_created_at` (`*time.Time`) | Optional original source creation/birth timestamp supplied by clients that can retrieve it. Strictly separated from immutable server `files.created_at`. `nil` when unavailable (never fabricated from upload time, `mtime`, or media capture time). |
+| **Timestamp provenance** | `files.props.last_modified_is_source` (`bool`), `files.props.version_modified_is_source` (`map[string]bool`) | Distinguishes explicit source timestamps (including Unix epoch `0` and pre-1970 negative values) from server-generated `time.Now()` timestamps. Server-generated timestamps are acceptable for newly created/edited content with no source timestamp, but are never misrepresented as original source timestamps. |
+| **Per-file logical version timestamps** | `files.props.version_modified_at` (`map[string]time.Time`) | Maps entity ID (decimal string) to the modification timestamp recorded for that version **on this logical file** (never borrowed from a sibling file sharing the same physical entity). `VersionControl` restores the selected version's recorded timestamp and provenance flag. Legacy versions lacking an entry leave `files.updated_at` untouched instead of inventing `time.Now()`. |
+| **Metadata / record change time (`ctime`) & access time (`atime`)** | Not overloaded onto `files.updated_at` | Cloudreve's `ent/schema/file.go` update hook and `Entity`'s `UpdateDefault(time.Now)` have been removed so bookkeeping updates leave `mtime` and `entities.updated_at` untouched in SQL (no stale read-modify-write). `atime` is not tracked and is written as `0` in NTFS ZIP extra fields rather than fabricated. |
+| **Physical entity timestamps** | `entities.created_at` (immutable), `entities.updated_at` | Physical blob/version record timestamps (`EntityCommonMixin` has no `UpdateDefault`). Never mutated by refcount changes, M2M links, relocation, recycle options, or key rotation, and never substituted for logical file timestamps in ZIP archives. |
+| **Embedded media metadata** | `metadata` (`music:*`, `exif:*`, etc.), unique on `(file_id, name)` | Owned independently per logical file; never copied between sibling files sharing an entity and never silently substituted into `files.updated_at`. |
 
-### Dedicated Source Timestamp Fields (Design Decision)
+### Missing vs. Epoch (`0`) vs. Pre-1970 Timestamps
+- `service/explorer/upload.go` uses `*int64` for `last_modified` and `source_created_at`: omitted/`null` means *unavailable*, `0` means `1970-01-01T00:00:00Z`, and negative values represent pre-1970 timestamps.
+- `pkg/webdav/webdav.go` parses `X-OC-Mtime` (Unix seconds integer, including `0` and negative values) on both regular and ranged `PUT`.
+- `frontend/src/component/Uploader/core/uploader/base.ts` sends `last_modified` whenever `Number.isFinite(file.lastModified)` (preserving `0` and negative values).
+- `desktop/crates/cloudreve-sync/src/tasks/upload.rs` converts `SystemTime` using signed `i64` arithmetic without clamping pre-1970 values to `0`, and sends `source_created_at` via `meta.created().ok()` when supported by the OS/filesystem.
 
-Adding separate `source_modified_at` / `source_created_at` columns is **deferred** as a standalone feature request rather than bundled into these bug fixes:
-- Browser `File` API exposes only `lastModified`, not OS birth time (`btime`/`crtime`).
-- Introducing new columns requires schema migration, API/DTO updates, frontend/WebDAV/CLI/sync changes, and would not recover historical timestamps already overwritten in existing rows.
-- Explicitly preserving `files.updated_at` and `entities.updated_at` on non-content mutations fixes the live data-loss bugs cleanly without breaking existing consumers (sorting, filtering, WebDAV, desktop sync).
+### Archive ZIP Precision & Consistency
+All three archive paths — sequential (`CreateHeader`), parallel DEFLATE (`CreateRaw`), and slave (`SlaveCreateArchiveTask`) — call the shared `fs.ApplyZipTimestamps` helper:
+- Populates legacy MS-DOS `ModifiedDate`/`ModifiedTime` in UTC (2s fallback).
+- Clears `FileHeader.Modified` before calling `CreateHeader` so Go's `archive/zip` does not append a duplicate trailing `0x5455` field.
+- Emits Info-ZIP `0x5455` Extended Timestamp in UTC (1s precision, with optional `crtime` flag `0x04` when `source_created_at` is present and within `[0, 2^32-1]`).
+- Emits NTFS `0x000a` Extra Field **last** with exact **100-nanosecond precision** from year 1601 onwards (handling odd seconds, sub-second ticks, epoch `0`, pre-1970, and optional `ctime`; `atime` is always `0`).
+
+### Client Capabilities, Limitations & Timestamp-Preserving Downloads
+
+| Surface | Preserves `mtime`? | Preserves `btime`/`crtime`? | Notes & Limitations |
+| --- | --- | --- | --- |
+| **Web browser upload** | Yes (incl. `0`/negative) | **No** (browser limit) | The browser `File` API exposes only `lastModified`, not OS birth time. `source_created_at` stays unset rather than fabricated. |
+| **Web browser ordinary download** | **No** (browser limit) | **No** (browser limit) | Browsers cannot restore OS filesystem timestamps on saved downloads. **Use a timestamp-preserving download method:** (a) download as a **ZIP archive** from Cloudreve and extract with a timestamp-aware tool (`unzip`, 7-Zip, WinRAR, Windows Explorer), or (b) download via **desktop sync client** (which sets Windows placeholder timestamps from server metadata). |
+| **Desktop sync client (Rust)** | Yes (incl. pre-1970) | Yes (where OS supports `meta.created()`) | Primary remote change signal is `primary_entity` (entity hashid ETag). Replacing content creates a new entity ID, so replacement is **always detectable even when `mtime` and `size` are identical**. Note: restoring an older version whose `mtime` is strictly older than the local version currently yields `RemoteChange::Older` (safety guard against silent rollback) — track as a sync follow-up. |
+| **CLI (`cli/`)** | Planned follow-up | Planned follow-up | `cli/src/platform/state.ts` reads `birthtimeMs` only for local identity today. Timestamp-preserving CLI upload (`last_modified` + `source_created_at`) and download (`utimes` from `FileResponse.updated_at`) are the recommended cross-platform CLI path. |
+| **WebDAV** | Yes via `X-OC-Mtime` (`PUT` & ranged `PUT`); `PROPFIND` exposes `getlastmodified` | Not via standard `PROPFIND` | Clients that do not send `X-OC-Mtime` get server-generated `time.Now()` with `last_modified_is_source = false`. |
+| **ZIP archive & extract** | Yes (100ns NTFS + 1s `0x5455` + 2s DOS) | Yes in ZIP (`0x000a` + `0x5455` when known) | Extraction reads `f.FileInfo.ModTime()` and passes it to `fm.Update`. |
+| **Migrations / backup / recovery** | Yes (`EntityCommonMixin` + no `File` hook) | Yes (`files.props` JSON preserved verbatim by `migrate-pg`) | `cloudreve migrate-pg` copies `files.props`, `updated_at`, and `created_at` verbatim. |
 
 ---
 

@@ -178,10 +178,12 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 
 	payload := []byte("cloudreve-pg-dedup-audit-payload-0123456789abcdef")
 	hash := sha256Hex(payload)
-	// Use even UTC seconds so DOS ZIP Modified timestamps compare exactly.
-	tsA := time.Date(2020, 1, 10, 8, 0, 2, 0, time.UTC)
-	tsB := time.Date(2023, 7, 20, 14, 30, 4, 0, time.UTC)
-	tsC := time.Date(2025, 11, 5, 22, 16, 6, 0, time.UTC)
+	// Exercise odd seconds, microsecond precision (PG TIMESTAMPTZ max),
+	// non-UTC timezone, and pre-1970 values.
+	tsA := time.Date(2020, 1, 10, 8, 0, 3, 123456000, time.UTC)
+	tsB := time.Date(2023, 7, 20, 14, 30, 5, 987654000, time.FixedZone("CEST", 2*3600))
+	tsC := time.Date(1969, 12, 31, 23, 59, 59, 500000000, time.UTC)
+	srcCrB := time.Date(2019, 3, 2, 1, 2, 3, 456789000, time.UTC)
 
 	makeURI := func(rel string) *fs.URI {
 		u, err := fs.NewUriFromString(myRoot + "/" + rel)
@@ -195,12 +197,13 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 	// 1. Normal upload with real bytes on disk.
 	sessA, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
 		Props: &fs.UploadProps{
-			Uri:             uriA,
-			Size:            int64(len(payload)),
-			Hash:            hash,
-			LastModified:    &tsA,
-			UploadSessionID: uuid.Must(uuid.NewV4()).String(),
-			ExpireAt:        time.Now().Add(time.Hour),
+			Uri:                  uriA,
+			Size:                 int64(len(payload)),
+			Hash:                 hash,
+			LastModified:         &tsA,
+			LastModifiedIsSource: true,
+			UploadSessionID:      uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:             time.Now().Add(time.Hour),
 		},
 	})
 	require.NoError(t, err)
@@ -222,13 +225,15 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 	// 2. Rapid uploads with identical content/hash into distinct folders and timestamps.
 	sessB, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
 		Props: &fs.UploadProps{
-			Uri:             uriB,
-			Size:            int64(len(payload)),
-			Hash:            hash,
-			LastModified:    &tsB,
-			Metadata:        map[string]string{"tag:preserved-on-rapid": "#123456"},
-			UploadSessionID: uuid.Must(uuid.NewV4()).String(),
-			ExpireAt:        time.Now().Add(time.Hour),
+			Uri:                  uriB,
+			Size:                 int64(len(payload)),
+			Hash:                 hash,
+			LastModified:         &tsB,
+			SourceCreatedAt:      &srcCrB,
+			LastModifiedIsSource: true,
+			Metadata:             map[string]string{"tag:preserved-on-rapid": "#123456"},
+			UploadSessionID:      uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:             time.Now().Add(time.Hour),
 		},
 	})
 	require.NoError(t, err)
@@ -237,12 +242,13 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 
 	sessC, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
 		Props: &fs.UploadProps{
-			Uri:             uriC,
-			Size:            int64(len(payload)),
-			Hash:            hash,
-			LastModified:    &tsC,
-			UploadSessionID: uuid.Must(uuid.NewV4()).String(),
-			ExpireAt:        time.Now().Add(time.Hour),
+			Uri:                  uriC,
+			Size:                 int64(len(payload)),
+			Hash:                 hash,
+			LastModified:         &tsC,
+			LastModifiedIsSource: true,
+			UploadSessionID:      uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:             time.Now().Add(time.Hour),
 		},
 	})
 	require.NoError(t, err)
@@ -260,6 +266,11 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 	require.Equal(t, 3, entAfterRapid.ReferenceCount)
 	require.True(t, entAfterRapid.UpdatedAt.Equal(tsA), "entity updated_at changed after rapid upload: %v vs %v", entAfterRapid.UpdatedAt, tsA)
 	require.Equal(t, int64(len(payload)*3), client.User.GetX(ctx, user.ID).Storage)
+
+	// Verify source birth time & provenance stay independent per logical file.
+	require.True(t, rowA.Props != nil && rowA.Props.LastModifiedIsSource && rowA.Props.SourceCreatedAt == nil)
+	require.True(t, rowB.Props != nil && rowB.Props.LastModifiedIsSource && rowB.Props.SourceCreatedAt != nil && rowB.Props.SourceCreatedAt.Equal(srcCrB))
+	require.True(t, rowC.Props != nil && rowC.Props.LastModifiedIsSource && rowC.Props.SourceCreatedAt == nil)
 
 	// Regression: req.Props.Metadata is persisted on rapid upload and isolated to copy1.bin.
 	fileBLoaded, err := fm.Get(ctx, uriB, dbfs.WithFilePublicMetadata())
@@ -344,7 +355,9 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 		require.Equal(t, payload, got, "%s downloaded bytes mismatch", tc.name)
 	}
 
-	// 5. Verify actual ZIP entry bytes and Modified timestamps (sequential & parallel master archive paths).
+	// 5. Verify actual ZIP entry bytes, exact 100ns Modified timestamps (sequential & parallel),
+	//    and real filesystem extraction via os.Chtimes + os.Stat.
+	extractRoot := t.TempDir()
 	for _, tc := range []struct {
 		name string
 		opts []fs.Option
@@ -359,14 +372,22 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 		entries := readZipEntries(t, buf.Bytes())
 		require.Len(t, entries, 3, tc.name)
 		for name, wantTS := range map[string]time.Time{
-			"/original.bin": tsA,
-			"/copy1.bin":    tsB,
-			"/copy2.bin":    tsC,
+			"/original.bin": tsA.UTC(),
+			"/copy1.bin":    tsB.UTC(),
+			"/copy2.bin":    tsC.UTC(),
 		} {
 			entry, ok := entries[name]
 			require.True(t, ok, "%s missing zip entry %q (got %v)", tc.name, name, entries)
 			require.Equal(t, payload, entry.data, "%s zip entry %q bytes mismatch", tc.name, name)
 			require.True(t, entry.modified.UTC().Equal(wantTS), "%s zip entry %q modified = %v, want %v", tc.name, name, entry.modified.UTC(), wantTS)
+
+			outPath := filepath.Join(extractRoot, tc.name+name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(outPath), 0o755))
+			require.NoError(t, os.WriteFile(outPath, entry.data, 0o644))
+			require.NoError(t, os.Chtimes(outPath, entry.modified.UTC(), entry.modified.UTC()))
+			st, err := os.Stat(outPath)
+			require.NoError(t, err)
+			require.True(t, st.ModTime().UTC().Equal(wantTS), "%s extracted stat mtime = %v, want %v", tc.name, st.ModTime().UTC(), wantTS)
 		}
 	}
 
@@ -380,10 +401,105 @@ func TestLifecycleDedupDownloadAndArchivePostgres(t *testing.T) {
 	require.True(t, dryRunTimes["/copy1.bin"].Equal(tsB), "dry-run /copy1.bin = %v, want %v", dryRunTimes["/copy1.bin"], tsB)
 	require.True(t, dryRunTimes["/copy2.bin"].Equal(tsC), "dry-run /copy2.bin = %v, want %v", dryRunTimes["/copy2.bin"], tsC)
 
-	// Explicit design check: manager.PatchMedata sets UpdateModifiedAt=true for tag:* (tested by metadata_test.go).
-	require.NoError(t, fm.PatchMedata(ctx, []*fs.URI{uriB}, fs.MetadataPatch{Key: "tag:group", Value: "#00ff00"}))
+	// Mandatory invariant: Cloudreve-only metadata edits (tags, colors) MUST NOT change mtime.
+	require.NoError(t, fm.PatchMedata(ctx, []*fs.URI{uriB},
+		fs.MetadataPatch{Key: "tag:group", Value: "#00ff00"},
+		fs.MetadataPatch{Key: "customize:icon_color", Value: "#112233"},
+	))
 	tagUpdated := client.File.GetX(ctx, sessB.FileID).UpdatedAt
-	require.True(t, !tagUpdated.Equal(tsB), "expected explicit tag:* metadata edit to keep UpdateModifiedAt=true behavior")
+	require.True(t, tagUpdated.Equal(tsB), "metadata edit mutated copy1.bin updated_at: got %v, want %v", tagUpdated.UTC(), tsB.UTC())
+
+	// Mandatory invariant: omitted LastModified sets LastModifiedIsSource=false; epoch 0 sets true.
+	epochTS := time.Unix(0, 0).UTC()
+	epochURI := makeURI("dirA/epoch.bin")
+	epochSess, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
+		Props: &fs.UploadProps{
+			Uri:                  epochURI,
+			Size:                 int64(len(payload)),
+			LastModified:         &epochTS,
+			LastModifiedIsSource: true,
+			UploadSessionID:      uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:             time.Now().Add(time.Hour),
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fm.Upload(ctx, &fs.UploadRequest{File: io.NopCloser(bytes.NewReader(payload)), Props: epochSess.Props.Copy(), Mode: fs.ModeOverwrite}, epochSess.Policy, epochSess))
+	epochFile, err := fm.CompleteUpload(ctx, epochSess)
+	require.NoError(t, err)
+	require.True(t, epochFile.UpdatedAt().UTC().Equal(epochTS))
+	require.True(t, client.File.GetX(ctx, epochSess.FileID).Props.LastModifiedIsSource)
+
+	noTimeURI := makeURI("dirA/no-source-time.bin")
+	noTimeSess, err := fm.PrepareUpload(ctx, &fs.UploadRequest{
+		Props: &fs.UploadProps{
+			Uri:             noTimeURI,
+			Size:            int64(len(payload)),
+			UploadSessionID: uuid.Must(uuid.NewV4()).String(),
+			ExpireAt:        time.Now().Add(time.Hour),
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fm.Upload(ctx, &fs.UploadRequest{File: io.NopCloser(bytes.NewReader(payload)), Props: noTimeSess.Props.Copy(), Mode: fs.ModeOverwrite}, noTimeSess.Policy, noTimeSess))
+	noTimeFile, err := fm.CompleteUpload(ctx, noTimeSess)
+	require.NoError(t, err)
+	require.False(t, client.File.GetX(ctx, noTimeSess.FileID).Props.LastModifiedIsSource, "server-generated mtime must not claim source provenance")
+	require.False(t, noTimeFile.UpdatedAt().IsZero())
+
+	// Mandatory invariant: version restoration restores the selected logical version's mtime,
+	// and same-mtime/same-size replacement produces a new primary_entity ETag for sync.
+	if user.Settings == nil {
+		user.Settings = &types.UserSetting{}
+	}
+	user.Settings.VersionRetention = true
+	user.Settings.VersionRetentionMax = 5
+	user = client.User.UpdateOne(user).SetSettings(user.Settings).SaveX(ctx)
+	user = client.User.Query().Where(entuser.ID(user.ID)).WithGroup().OnlyX(ctx)
+	verFM := manager.NewFileManager(dep, user)
+	defer verFM.Recycle()
+	verURI := makeURI("dirA/versioned.bin")
+	v1Bytes := []byte("version-1-bytes!")
+	v2Bytes := []byte("version-2-bytes!")
+	v3Bytes := []byte("version-3-bytes!")
+	tsV1 := time.Date(2021, 2, 3, 4, 5, 7, 100000000, time.UTC)
+	tsV2 := time.Date(2024, 5, 6, 7, 8, 9, 200000000, time.UTC)
+
+	verUpload := func(data []byte, ts time.Time) fs.File {
+		et := types.EntityTypeVersion
+		s, err := verFM.PrepareUpload(ctx, &fs.UploadRequest{
+			Props: &fs.UploadProps{
+				Uri:                  verURI,
+				Size:                 int64(len(data)),
+				EntityType:           &et,
+				LastModified:         &ts,
+				LastModifiedIsSource: true,
+				UploadSessionID:      uuid.Must(uuid.NewV4()).String(),
+				ExpireAt:             time.Now().Add(time.Hour),
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, verFM.Upload(ctx, &fs.UploadRequest{File: io.NopCloser(bytes.NewReader(data)), Props: s.Props.Copy(), Mode: fs.ModeOverwrite}, s.Policy, s))
+		f, err := verFM.CompleteUpload(ctx, s)
+		require.NoError(t, err)
+		return f
+	}
+	v1 := verUpload(v1Bytes, tsV1)
+	require.True(t, v1.UpdatedAt().UTC().Equal(tsV1))
+	v2 := verUpload(v2Bytes, tsV2)
+	require.True(t, v2.UpdatedAt().UTC().Equal(tsV2))
+	require.NotEqual(t, v1.PrimaryEntityID(), v2.PrimaryEntityID())
+	// Replace with identical mtime & size but different bytes -> new primary_entity ETag.
+	v3 := verUpload(v3Bytes, tsV2)
+	require.True(t, v3.UpdatedAt().UTC().Equal(tsV2))
+	require.NotEqual(t, v2.PrimaryEntityID(), v3.PrimaryEntityID(), "same-mtime/same-size replacement must change ETag/primary_entity")
+	// Restore v1 -> logical file mtime restores tsV1 (NOT time.Now() and NOT tsV2).
+	require.NoError(t, verFM.SetCurrentVersion(ctx, verURI, v1.PrimaryEntityID()))
+	restoredVer := client.File.GetX(ctx, v1.ID())
+	require.Equal(t, v1.PrimaryEntityID(), restoredVer.PrimaryEntity)
+	require.True(t, restoredVer.UpdatedAt.UTC().Equal(tsV1), "version restore updated_at = %v, want %v", restoredVer.UpdatedAt.UTC(), tsV1)
+	require.Equal(t, v1Bytes, readAllEntityBytes(t, ctx, verFM, restoredVer.PrimaryEntity))
+
+	// Cleanup extra test files so quota assertions for A/B/C stay exact.
+	require.NoError(t, fm.Delete(ctx, []*fs.URI{epochURI, noTimeURI, verURI}, fs.WithSysSkipSoftDelete(true)))
 
 	// Regression: trash (SoftDelete) -> Restore preserves copy2.bin's logical updated_at.
 	require.NoError(t, fm.Delete(ctx, []*fs.URI{uriC}))
