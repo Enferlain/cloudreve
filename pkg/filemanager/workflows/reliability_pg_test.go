@@ -791,4 +791,69 @@ func TestEntityHashVerifyTaskAndBacklogInvariantsPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, held.ReferenceCount, "in-memory ReferenceCount must match DB after UnlinkEntity")
 	require.Equal(t, 1, client.Entity.GetX(ctx, goodEnt.ID).ReferenceCount)
+
+	// 5. Reverification failure demotes previously verified entity in non-dry-run
+	// mode while preserving bytes and historical hash; dry-run never mutates DB.
+	corruptableData := []byte("ORIGINAL-VERIFIED-CONTENT")
+	corruptableHash := sha256Hex(corruptableData)
+	corruptablePath := tmpDir + "/reverify.bin"
+	require.NoError(t, os.WriteFile(corruptablePath, corruptableData, 0o644))
+	revEnt := client.Entity.Create().
+		SetType(int(types.EntityTypeVersion)).
+		SetSource(corruptablePath).
+		SetSize(int64(len(corruptableData))).
+		SetHash(corruptableHash).
+		SetReferenceCount(1).
+		SetCreatedBy(alice.ID).
+		SetStoragePolicyEntities(policy.ID).
+		SetProps(&types.EntityProps{HashVerified: true}).
+		SaveX(ctx)
+	// Confirm eligible before corruption.
+	foundBefore, err := dep.FileClient().FindEntityByHash(aCtx, corruptableHash, int64(len(corruptableData)), alice.ID, false)
+	require.NoError(t, err)
+	require.Equal(t, revEnt.ID, foundBefore.ID)
+
+	// Silently flip bytes on disk (same size, different SHA-256).
+	flippedData := []byte("CORRUPTD-VERIFIED-CONTENT")
+	require.Equal(t, len(corruptableData), len(flippedData))
+	require.NoError(t, os.WriteFile(corruptablePath, flippedData, 0o644))
+
+	// Dry-run reverification reports WouldDemote=1 without mutating HashVerified.
+	dryRevState := EntityHashVerifyState{PolicyID: policy.ID, BatchSize: 25, MarkVerified: false, Reverify: true}
+	dryRevRaw, err := json.Marshal(dryRevState)
+	require.NoError(t, err)
+	dryRevTask := NewEntityHashVerifyTaskFromModel(&ent.Task{PrivateState: string(dryRevRaw)})
+	st, err = dryRevTask.Do(aCtx)
+	require.NoError(t, err)
+	require.Equal(t, enttask.StatusCompleted, st)
+	require.NoError(t, json.Unmarshal([]byte(dryRevTask.State()), &dryRevState))
+	require.Equal(t, 1, dryRevState.WouldDemote)
+	require.True(t, client.Entity.GetX(ctx, revEnt.ID).Props.HashVerified, "dry-run must not demote HashVerified")
+
+	// Non-dry-run reverification demotes HashVerified=false, preserves bytes & hash.
+	applyRevState := EntityHashVerifyState{PolicyID: policy.ID, BatchSize: 25, MarkVerified: true, Reverify: true}
+	applyRevRaw, err := json.Marshal(applyRevState)
+	require.NoError(t, err)
+	applyRevTask := NewEntityHashVerifyTaskFromModel(&ent.Task{PrivateState: string(applyRevRaw)})
+	st, err = applyRevTask.Do(aCtx)
+	require.NoError(t, err)
+	require.Equal(t, enttask.StatusCompleted, st)
+	require.NoError(t, json.Unmarshal([]byte(applyRevTask.State()), &applyRevState))
+	require.Equal(t, 1, applyRevState.DemotedCount)
+	revAfter := client.Entity.GetX(ctx, revEnt.ID)
+	require.False(t, revAfter.Props.HashVerified, "reverification mismatch must demote entity from dedup eligibility")
+	require.Equal(t, corruptableHash, revAfter.Hash, "historical hash must never be overwritten")
+	revDisk, err := os.ReadFile(corruptablePath)
+	require.NoError(t, err)
+	require.Equal(t, flippedData, revDisk, "reverification must never alter physical bytes")
+	_, findAfterErr := dep.FileClient().FindEntityByHash(aCtx, corruptableHash, int64(len(corruptableData)), alice.ID, false)
+	require.True(t, ent.IsNotFound(findAfterErr), "demoted entity must be ineligible for dedup")
+
+	// 6. CAS protection refuses stale update after concurrent entity modification.
+	staleSnap := client.Entity.GetX(ctx, revEnt.ID)
+	client.Entity.UpdateOneID(revEnt.ID).SetHash(sha256Hex(flippedData)).ExecX(ctx)
+	updated, err := updateEntityHashVerifiedCAS(aCtx, dep, staleSnap, true)
+	require.NoError(t, err)
+	require.False(t, updated, "CAS must refuse updating hash_verified after concurrent hash change")
+	require.False(t, client.Entity.GetX(ctx, revEnt.ID).Props.HashVerified)
 }

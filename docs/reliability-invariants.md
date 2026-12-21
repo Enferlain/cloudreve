@@ -17,9 +17,9 @@ Future changes, upstream rebases, and bug fixes MUST uphold these guarantees:
 
 - **Deployment recommendation:** For our single-node private NixOS NAS deployment, **keep `MemoStore` (default, persisted to `data/cache_persist.bin` on clean shutdown)** — adding a separate Redis service is unnecessary operational surface for single-node family use.
 - **Why Redis alone does not solve crash recovery:** Even with Redis, a persisted `Finalizing=true` flag without a lease permanently strands an upload after a process kill/restart. This fork adds:
-  - A bounded `FinalizingAt` lease (`2m` default; legacy zero timestamps treated as reclaimable) on both `MarkChunkUploaded` and `MarkRangeUploaded`.
-  - Retryable conflict responses (`CodeLockConflict` / HTTP `409`) when a duplicate final chunk/range arrives while finalization is still active (never a false `200`/`201`).
-  - Post-commit idempotency in `dbfs.CompleteUpload` so a retry arriving after a DB commit whose HTTP response was lost (and whose lock was already unlocked) returns the committed file cleanly instead of failing with `ErrLockExpired`.
+  - A bounded `FinalizingAt` lease (`2m` default; legacy zero timestamps treated as reclaimable) renewed by an active heartbeat (`40s` default) during `CompleteUpload` (including slow SHA-256 verification on multi-GB files) on both `MarkChunkUploaded` and `MarkRangeUploaded`, plus an ownership check (`ownsUploadFinalizationLease`) before entering `dbfs.CompleteUpload`.
+  - Retryable conflict responses (`CodeLockConflict` / HTTP `409`) when a duplicate final chunk/range arrives while finalization is still active (checked in `LocalUpload` **before** `m.Upload` so active verification bytes are never overwritten mid-hash, and never returning a false `200`/`201`).
+  - A compact `Completed: true` KV tombstone (`5m` TTL) plus DB verification in `LocalUpload` and post-commit idempotency in `dbfs.CompleteUpload`, so retries arriving after a DB commit whose HTTP response was lost return `200 OK` without touching the committed blob or returning `CodeUploadSessionExpired` (and still reject other users or deleted files).
   - Deferring WebDAV `mapKey` deletion until after `m.CompleteUpload` succeeds.
 - **Hard kill (`SIGKILL` / power loss) caveat:** Under `MemoStore`, in-flight chunk progress in memory is lost on an ungraceful crash; the client simply restarts the upload cleanly (server-side placeholder cleanup and stale-entity recycling handle orphaned chunks). Already-committed files remain durable in PostgreSQL/SQLite.
 
@@ -29,11 +29,13 @@ Future changes, upstream rebases, and bug fixes MUST uphold these guarantees:
 - **No database schema migration is required.** `EntityProps.HashVerified` lives inside the existing JSON `recycle_options` column on `entities`.
 - **Legacy entities are safe and readable:** Existing files are untouched, download identically, and retain their stored bytes and historical `hash` values.
 - **Deduplication eligibility:** Legacy entities created before server-side hash verification do **not** carry `hash_verified: true` and are intentionally **excluded** from `FindEntityByHash` (rapid upload). New local unencrypted uploads are SHA-256 verified during `CompleteUpload` and marked `hash_verified: true` on exact match.
-- **Backfilling verification (opt-in):** Use the resumable `EntityHashVerifyTask` (`pkg/filemanager/workflows/hash_verify.go`, task type `entity_hash_verify`) to stream existing local unencrypted entities in bounded slices (default 25 entities per slice with pause between slices, ~32 KB streaming buffer per file, zero temp SSD writes):
-  - Run with `mark_verified: false` first for a read-only dry-run audit.
-  - Run with `mark_verified: true` only when ready to mark exact SHA-256 + size matches as `hash_verified: true`.
-  - Mismatching historical hashes and existing file bytes are **never** overwritten or modified; mismatches are logged and recorded explicitly in task state for manual investigation.
-  - Note: No HTTP/UI trigger is wired for `entity_hash_verify` yet; invoke it via backend task queueing / maintenance tooling when ready.
+- **Backfilling & reverification (administrator maintenance CLI):** Use `cloudreve verify-hashes -c /var/lib/cloudreve/conf.ini --policy-id <ID>` (dry-run by default; streams local unencrypted entities in bounded slices, default `25`, max `100`, ~32 KB buffer, zero temp SSD writes):
+  - Default dry-run: `cloudreve verify-hashes -c /var/lib/cloudreve/conf.ini --policy-id <ID>`
+  - Opt-in verification backfill: add `--apply` (sets `hash_verified: true` on exact SHA-256 + size matches via conditional CAS `UPDATE` matching `hash`, `size`, `source`, `storage_policy_entities`, and `upload_session_id IS NULL`).
+  - Re-verify previously verified entities: add `--apply --reverify`. Any mismatching previously verified entity is **demoted** to `hash_verified: false` (ineligible for dedup), while its historical `hash` and physical bytes are **never** overwritten or modified.
+  - Resuming after interruption (`SIGINT`/`SIGTERM` or `--max-batches`): pass `--cursor <ID>` printed on exit.
+  - Exits non-zero (`1`) when any `mismatch_count > 0` or `error_count > 0`.
+  - Note: No HTTP/UI trigger is wired for `entity_hash_verify` yet; run it as an administrator-only CLI maintenance command with access to `conf.ini` and the database.
 
 ### Database Compatibility & Concurrency
 - Both SQLite (single-writer) and PostgreSQL 18 (under `READ COMMITTED`) are supported.
