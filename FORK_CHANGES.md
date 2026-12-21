@@ -126,11 +126,30 @@ Purpose: keep a hardened, reproducible private family NAS build for NixOS behind
 - `pkg/mediameta/music.go`, `pkg/mediameta/music_test.go`, `pkg/filemanager/manager/mediameta.go`: Add `SanitizeText` to ensure extracted media metadata is valid UTF-8 and NUL-free before persistence (preserving valid UTF-8 unchanged and using `U+FFFD` replacement when legacy encoding is unspecified, such as ID3v1, or malformed in ID3v2/Vorbis/MP4).
 - `pkg/dbmigrate/{migrate.go,types.go,verify.go,migrate_test.go}`, `cmd/migrate_pg.go`: Add opt-in `--repair-media-metadata` flag (default remains strict) restricting `U+FFFD` / NUL repair strictly to recognized `music:*` free-text keys (`title`, `album`, `artist`, `album_artists`, `composer`, `genre`) in `metadata.value`, preserving valid values and all rows, verifying every repaired `(id, name)` in PostgreSQL, and reporting IDs/keys/counts without exposing user metadata values.
 
-### 11. Rapid/Deduplicated Upload Timestamp Preservation & UI Clarification (uncommitted)
+### 11. Rapid/Deduplicated Upload Timestamp Preservation & UI Clarification (`636bb46c`)
 - `inventory/file.go` (`CreateFile`, `LinkedEntityID != 0`): Apply `args.EntityParameters.ModifiedAt` via `SetUpdatedAt` on the follow-up `File.UpdateOne` call (preventing `ent/schema/file.go`'s update hook from replacing it with `time.Now()`), attach the M2M link from the `File` side (`AddEntityIDs(linked.ID)` instead of a second `Entity.UpdateOneID`), and pass `SetUpdatedAt(linked.UpdatedAt)` on the standalone guarded `Entity.Update()` refcount bump so `CommonMixin`'s `UpdateDefault(time.Now)` never alters the shared entity's timestamp. Return the saved `*ent.File` so callers see final `PrimaryEntity`, `Size`, and `UpdatedAt`.
 - `pkg/filemanager/fs/dbfs/upload.go` (`PrepareUpload`): Propagate `LastModified: req.Props.LastModified` on the rapid-upload `UploadSession.Props` return path for consistency with normal uploads.
 - `frontend/src/component/Uploader/UploadProgressBanner.tsx`, `frontend/public/locales/{en-US,hu-HU}/{application,dashboard}.json`: Wrap the banner's deduplication labels (both in-progress and completed states, including mixed batches) in the existing `deduplicatedTooltip` and clarify that deduplication saves storage space and network traffic without removing logical file entries.
 - Tests: `inventory/file_dedup_test.go` (`TestCreateFileLinkedEntityPreservesTimestamps`), `pkg/filemanager/fs/dbfs/upload_dedup_test.go` (`TestPrepareUploadRapidPreservesLastModifiedAndIndependentDelete`).
+
+### 12. Metadata, Deduplication, Archive & Lifecycle Audit Remediations
+- `20773945` — **Encryption boundary & rapid-upload metadata preservation:**
+  - `inventory/file.go` (`FindEntityByHash`): Skip entities carrying `Props.EncryptMetadata` (paginated Go-side filter, portable across SQLite/PostgreSQL/MySQL).
+  - `pkg/filemanager/fs/dbfs/upload.go` (`PrepareUpload`): Gate dedup lookup on `!policy.Settings.Encryption`, and persist `req.Props.Metadata` via `fc.UpsertMetadata` inside the rapid-upload transaction before commit.
+  - Tests: `inventory/file_dedup_test.go`, `pkg/filemanager/fs/dbfs/upload_dedup_test.go`.
+- `b002f2fb` — **Archive ZIP timestamp preservation (parallel & slave):**
+  - `pkg/filemanager/manager/archive.go` (`spoolEntry`): Call `res.header.SetModTime(job.file.UpdatedAt())` so `zipWriter.CreateRaw` writes DOS `ModifiedTime`/`ModifiedDate` instead of zeroing entries to `1979-11-30`.
+  - `pkg/filemanager/fs/fs.go`, `pkg/filemanager/manager/archive.go`, `pkg/filemanager/workflows/archive.go`: Add `WithDryRunFile` and `SlaveCreateArchiveEntity.Modified` so slave archives preserve logical `file.UpdatedAt()` (falling back to `entity.UpdatedAt()` only for legacy queued payloads).
+  - Tests: `pkg/filemanager/workflows/archive_timestamp_test.go`.
+- `80f692b9` — **Transaction correctness & physical policy capacity ordering:**
+  - `pkg/filemanager/fs/dbfs/dbfs.go` (`pickPolicy`, `pickByFreeCapacity`): Inherit active transaction via `inventory.InheritTx` to eliminate single-connection SQLite deadlocks during chained folder creation inside `PrepareUpload`.
+  - `pkg/filemanager/fs/dbfs/upload.go`, `pkg/filemanager/fs/dbfs/manage.go`: Run rapid-upload lookup before physical policy overflow/capacity checks (keeping user logical quota and file-rule validation intact), and remove physical destination policy capacity checks from `copyFiles` (zero new physical bytes).
+  - Tests: `pkg/filemanager/fs/dbfs/upload_dedup_test.go` (`TestPrepareUploadRapidSkipsFullPolicyCapacity` and missing-parent `SetMaxOpenConns(1)` coverage).
+- `9d44f432` — **Preserve entity & logical file timestamps on non-content mutations:**
+  - `inventory/file.go`, `cmd/masterkey.go`, `application/migrator/file.go`: Preserve `entities.updated_at` across `Copy`, `Delete`, `DeleteNodes`, `UnlinkEntity`, `RemoveStaleEntities`, `RelocateEntity`, `UpdateEntityProps`, `CreateEntity` (via `File.AddEntityIDs`), `masterkey` rotation, and migrator refcount bumps; preserve `files.updated_at` across `Copy`, `Rename`, `SetParent` (move/restore), and `SoftDelete` (trash). Deliberately retains upstream `UpdateModifiedAt = true` semantics on `tag:*`, `props:*`, and `customize:*` edits (`metadata_test.go`) and explicit content switches (`UpgradePlaceholder`, `VersionControl`).
+- **PostgreSQL 18.7 regression tests & dry-run reconciliation guide:**
+  - `pkg/filemanager/workflows/lifecycle_pg_test.go` (`CLOUDREVE_TEST_PG_URL`-gated): Strictly asserts rapid metadata preservation, encrypted-policy dedup block, actual downloaded bytes, sequential & parallel ZIP entry bytes and `Modified` timestamps, `WithDryRunFile` logical timestamps, Trash/Restore/Delete timestamp preservation, concurrent rapid-upload/`Copy`/`Delete` refcount invariants, and concurrent transactional stale-entity rollback.
+  - `docs/timestamp-reconciliation.md`: Explicit timestamp semantics, deferred dedicated source-timestamp decision, owner-scope authorization boundary, and read-only dry-run reconciliation procedure.
 
 ## Rebase Notes
 
